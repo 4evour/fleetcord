@@ -81,7 +81,7 @@ def _run(cmd, cwd, check=True):
     )
     if check and proc.returncode != 0:
         raise AssertionError(
-            "command failed (%d): %s\nstdout:\n%s\nstderr:\n%s"
+            "command failed (%d): %s | stdout: %s | stderr: %s"
             % (proc.returncode, " ".join(map(str, cmd)), proc.stdout, proc.stderr)
         )
     return proc
