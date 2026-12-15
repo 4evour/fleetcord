@@ -17,7 +17,7 @@ import { homedir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { BRIEFING } from './briefing.generated.js';
 export const name = 'fleetcord';
-export const inject = ['webServer', 'connection'];
+export const inject = ['webServer'];
 const MAX_BODY = 512 * 1024;
 /** A relayed instruction is a message, not a document; keep it bounded. */
 const MAX_RELAY_TEXT = 8000;
@@ -2037,13 +2037,14 @@ async function readJsonBody(request) {
     }
     return parsed;
 }
-function fenced(ctx, handler) {
+/**
+ * Guard a route handler so an unexpected error becomes a JSON 500 instead of
+ * an unhandled rejection. Admission is owned by the host web server: routes
+ * registered without an `auth` policy default to `required`, so the old
+ * `ctx.connection.requestRejection` pre-check (removed from DSH) is gone.
+ */
+function fenced(handler) {
     return async (request, response) => {
-        const rejection = ctx.connection.requestRejection(request);
-        if (rejection !== undefined) {
-            sendJson(response, rejection, { ok: false, error: 'request rejected by host fence' });
-            return;
-        }
         try {
             await handler(request, response);
         }
@@ -2063,14 +2064,16 @@ export function apply(ctx) {
         const disposeHealth = ctx.webServer.register({
             kind: 'exact',
             path: '/fleet/api/health',
-            handler: fenced(ctx, (request, response) => {
+            auth: 'required',
+            handler: fenced((request, response) => {
                 sendJson(response, 200, { ok: true, plugin: name, time: new Date().toISOString() });
             }),
         });
         const disposeState = ctx.webServer.register({
             kind: 'exact',
             path: '/fleet/api/state',
-            handler: fenced(ctx, async (request, response) => {
+            auth: 'required',
+            handler: fenced(async (request, response) => {
                 const method = (request.method || 'GET').toUpperCase();
                 if (method === 'GET') {
                     sendJson(response, 200, {
@@ -2117,7 +2120,8 @@ export function apply(ctx) {
         const disposeTurnEnd = ctx.webServer.register({
             kind: 'exact',
             path: '/fleet/api/turn-end',
-            handler: fenced(ctx, (request, response) => {
+            auth: 'required',
+            handler: fenced((request, response) => {
                 if ((request.method || 'GET').toUpperCase() !== 'GET') {
                     sendJson(response, 405, { ok: false, error: 'method not allowed' });
                     return;
@@ -2150,7 +2154,8 @@ export function apply(ctx) {
         const disposePending = ctx.webServer.register({
             kind: 'exact',
             path: '/fleet/api/pending',
-            handler: fenced(ctx, (request, response) => {
+            auth: 'required',
+            handler: fenced((request, response) => {
                 if ((request.method || 'GET').toUpperCase() !== 'GET') {
                     sendJson(response, 405, { ok: false, error: 'method not allowed' });
                     return;
@@ -2244,7 +2249,8 @@ export function apply(ctx) {
             const dispose = scoped.webServer.register({
                 kind: 'exact',
                 path: '/fleet/api/briefing',
-                handler: fenced(scoped, async (request, response) => {
+                auth: 'required',
+                handler: fenced(async (request, response) => {
                     if ((request.method || '').toUpperCase() !== 'POST') {
                         sendJson(response, 405, { ok: false, error: 'method not allowed' });
                         return;
@@ -2325,7 +2331,8 @@ export function apply(ctx) {
             const disposeRelay = scoped.webServer.register({
                 kind: 'exact',
                 path: '/fleet/api/relay',
-                handler: fenced(scoped, async (request, response) => {
+                auth: 'required',
+                handler: fenced(async (request, response) => {
                     if ((request.method || '').toUpperCase() !== 'POST') {
                         sendJson(response, 405, { ok: false, error: 'method not allowed' });
                         return;
