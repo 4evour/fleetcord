@@ -14,7 +14,6 @@ function createHarness(options = {}) {
   const listeners = new Map()
   const ctx = {
     agents: options.agents,
-    connection: { requestRejection: () => options.rejected },
     effect(callback) {
       const dispose = callback()
       if (typeof dispose === 'function') disposers.push(dispose)
@@ -110,15 +109,14 @@ async function withAgents(t, agents, run) {
   await run(harness, home)
 }
 
-test('fence rejects a request before any handler runs', async (t) => {
+test('every fleet route declares the host-enforced required auth policy', async (t) => {
   process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'dsh-fleet-test-'))
   t.after(() => { rmSync(process.env.DSH_HOME, { recursive: true, force: true }) })
-  const harness = createHarness({ rejected: 401 })
+  const harness = createHarness()
   t.after(() => { harness.dispose() })
-  const result = await callRoute(harness.route('/fleet/api/health'))
-  assert.equal(result.status, 401)
-  assert.equal(result.json.ok, false)
-  assert.match(result.json.error, /fence/)
+  const routes = [...harness.routes.values()]
+  assert.ok(routes.length >= 4)
+  for (const route of routes) assert.equal(route.auth, 'required', route.path + ' requires host authentication')
 })
 
 test('state GET returns defaults plus the briefing version', async (t) => {

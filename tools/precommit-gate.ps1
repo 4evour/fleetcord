@@ -22,6 +22,13 @@
         SKIP_COMMIT_GATE=1        skip this run (prints one line)
         git config fleetcord.gateHooks false   skip for this repository
         FLEETCORD_PRECOMMIT_BUDGET_SEC=<n>     change the 60s budget
+
+    IMPORTANT: this file must stay UTF-8 **with BOM** (see gate-hook-common.ps1).
+    Windows PowerShell 5.1 decodes a BOM-less .ps1 with the ANSI code page (936
+    on this host); a full-width char such as '）' left dangling then swallows the
+    following closing quote, and the hook dies with
+        Unexpected token '$TAG' in expression or statement.
+    gate.py --install-hooks re-adds the BOM if it ever goes missing.
 #>
 [CmdletBinding()]
 param(
@@ -322,7 +329,7 @@ function Invoke-BackendChecks {
             $steps += 'build:timeout-vet-ok'
         }
     } elseif ($r.ExitCode -ne 0) {
-        if ($text -match 'no (non-test )?Go files' -and $text -notmatch '\.go:/d+') {
+        if ($text -match 'no (non-test )?Go files' -and $text -notmatch '\.go:[0-9]+') {
             Write-Host "$TAG 受影响目录只有测试文件，go build 无事可做"
             $steps += 'build:only-tests'
         } else {

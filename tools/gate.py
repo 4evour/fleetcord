@@ -221,6 +221,30 @@ def _write_bytes(path: str, data: bytes) -> None:
         pass
 
 
+def _ensure_utf8_bom(path: str) -> bool:
+    """Re-add the UTF-8 BOM to a PowerShell script if it went missing.
+
+    Windows PowerShell 5.1 has no pwsh here, so it runs the hooks and decodes a
+    BOM-less .ps1 with the ANSI code page (936 on this host). Chinese text then
+    leaves a dangling lead byte: in '...（启用：...）"' the '）' eats the closing
+    quote, the string never terminates, and every push/commit dies with
+        Unexpected token '$TAG' in expression or statement.
+    A BOM pins the file to UTF-8 for both Windows PowerShell and pwsh.
+
+    Returns True when the BOM had to be added, False when it was already there.
+    """
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read()
+    except OSError:
+        return False
+    if data.startswith(b"\xef\xbb\xbf"):
+        return False
+    with open(path, "wb") as fh:
+        fh.write(b"\xef\xbb\xbf" + data)
+    return True
+
+
 def _load_registry() -> dict:
     if os.path.isfile(REGISTRY):
         try:
@@ -293,6 +317,13 @@ def install_hooks(repo: str) -> int:
     print("core.hooksPath: %s" % (info["hooksPath"] or "(未设置，走 .git/hooks)"))
     print("hooks 目录: %s" % info["hooksDir"])
     print("PowerShell: %s%s" % (ps, "" if os.path.basename(ps).lower().startswith("pwsh") else "（未找到 pwsh，回退 Windows PowerShell）"))
+
+    # The forwarding hooks are only as good as the scripts they forward to; a
+    # BOM-less .ps1 does not even parse under 5.1 (see _ensure_utf8_bom).
+    for ps1 in (PRECOMMIT_PS, PREPUSH_PS):
+        if _ensure_utf8_bom(ps1):
+            print("  编码修复：%s 缺 UTF-8 BOM，已补齐（否则 5.1 按 ANSI 解码会解析失败）"
+                  % os.path.basename(ps1))
 
     try:
         os.makedirs(info["hooksDir"], exist_ok=True)

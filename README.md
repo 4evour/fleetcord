@@ -97,7 +97,7 @@ docs/                   编排协议、操作手册、总监工简报、变更�
 | 变量 | 作用 |
 |---|---|
 | `FLEET_HOME` | 状态目录（默认 `$DSH_HOME/fleetcord`） |
-| `FLEET_WORKSPACE` | `overview` / `brief` 的工作区根（默认 `FLEET_HOME`） |
+| `FLEET_WORKSPACE` | `overview` / `brief` 的工作区根（默认仓库根，与 `sidecar-watchdog` 启动的 `watch` 一致） |
 | `DSH_HOME` | DSH home（默认 `~/.dsh`） |
 | `FLEET_SESSIONS` | DSH 会话日志目录（默认 `$DSH_HOME/sessions`） |
 | `GITLAB_TOKEN` | GitLab Tracker 的 token（变量名可配） |
@@ -179,7 +179,7 @@ python tools/fleetd.py --help
 | `FLEET_CONFIG` | `~/.config/fleetcord/config.json` | 配置文件位置 |
 | `DSH_HOME` | `~/.dsh` | DSH 根目录；状态默认写到 `$DSH_HOME/fleetcord` |
 | `FLEET_HOME` | `$DSH_HOME/fleetcord` | 只覆盖状态目录 |
-| `FLEET_WORKSPACE` | `$FLEET_HOME` | `overview` / `brief` 的工作区根 |
+| `FLEET_WORKSPACE` | 仓库根 | `overview` / `brief` 的工作区根（`targets.json` 也在其下 `state/fleet_watch/`） |
 | `FLEET_SESSIONS` | `$DSH_HOME/sessions` | DSH 会话日志目录 |
 | `FLEET_TARGETS` | `$FLEET_HOME/targets.json` | 别名表 |
 | `FLEET_REVIEW_DIR` | `~/local-review` | 本地 review 门禁目录（`review.py` / `config.json`） |

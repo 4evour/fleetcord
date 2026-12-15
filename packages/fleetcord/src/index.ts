@@ -34,12 +34,10 @@ interface WebServerService {
   register(route: {
     kind: 'exact' | 'prefix'
     path: string
+    /** Host-enforced admission policy; omitted routes default to 'required' in DSH. */
+    auth?: 'anonymous' | 'required' | 'deny'
     handler: (req: HttpRequestLike, res: HttpResponseLike) => void | Promise<void>
   }): () => void
-}
-
-interface ConnectionService {
-  requestRejection(request: { headers: Record<string, string | string[] | undefined> }): 401 | 403 | undefined
 }
 
 /** Subset of the host `agents` service (dsh-agent): live handles by session id. */
@@ -54,7 +52,6 @@ interface AgentsService {
 
 interface HostContext {
   agents?: AgentsService
-  connection: ConnectionService
   effect(callback: () => (() => void | Promise<void>) | void, label: string): void
   inject(services: string[], callback: (scoped: HostContext) => void): void
   webServer: WebServerService
@@ -72,7 +69,7 @@ interface SessionEventLike {
 }
 
 export const name = 'fleetcord'
-export const inject = ['webServer', 'connection']
+export const inject = ['webServer']
 
 const MAX_BODY = 512 * 1024
 /** A relayed instruction is a message, not a document; keep it bounded. */
@@ -2483,13 +2480,14 @@ async function readJsonBody(request: HttpRequestLike): Promise<Record<string, un
   return parsed as Record<string, unknown>
 }
 
-function fenced(ctx: HostContext, handler: (req: HttpRequestLike, res: HttpResponseLike) => Promise<void> | void) {
+/**
+ * Guard a route handler so an unexpected error becomes a JSON 500 instead of
+ * an unhandled rejection. Admission is owned by the host web server: routes
+ * registered without an `auth` policy default to `required`, so the old
+ * `ctx.connection.requestRejection` pre-check (removed from DSH) is gone.
+ */
+function fenced(handler: (req: HttpRequestLike, res: HttpResponseLike) => Promise<void> | void) {
   return async (request: HttpRequestLike, response: HttpResponseLike): Promise<void> => {
-    const rejection = ctx.connection.requestRejection(request)
-    if (rejection !== undefined) {
-      sendJson(response, rejection, { ok: false, error: 'request rejected by host fence' })
-      return
-    }
     try {
       await handler(request, response)
     } catch (error) {
@@ -2509,14 +2507,16 @@ export function apply(ctx: HostContext): void {
     const disposeHealth = ctx.webServer.register({
       kind: 'exact',
       path: '/fleet/api/health',
-      handler: fenced(ctx, (request, response) => {
+      auth: 'required',
+      handler: fenced((request, response) => {
         sendJson(response, 200, { ok: true, plugin: name, time: new Date().toISOString() })
       }),
     })
     const disposeState = ctx.webServer.register({
       kind: 'exact',
       path: '/fleet/api/state',
-      handler: fenced(ctx, async (request, response) => {
+      auth: 'required',
+      handler: fenced(async (request, response) => {
         const method = (request.method || 'GET').toUpperCase()
         if (method === 'GET') {
           sendJson(response, 200, {
@@ -2561,7 +2561,8 @@ export function apply(ctx: HostContext): void {
     const disposeTurnEnd = ctx.webServer.register({
       kind: 'exact',
       path: '/fleet/api/turn-end',
-      handler: fenced(ctx, (request, response) => {
+      auth: 'required',
+      handler: fenced((request, response) => {
         if ((request.method || 'GET').toUpperCase() !== 'GET') {
           sendJson(response, 405, { ok: false, error: 'method not allowed' })
           return
@@ -2588,7 +2589,8 @@ export function apply(ctx: HostContext): void {
     const disposePending = ctx.webServer.register({
       kind: 'exact',
       path: '/fleet/api/pending',
-      handler: fenced(ctx, (request, response) => {
+      auth: 'required',
+      handler: fenced((request, response) => {
         if ((request.method || 'GET').toUpperCase() !== 'GET') {
           sendJson(response, 405, { ok: false, error: 'method not allowed' })
           return
@@ -2674,7 +2676,8 @@ export function apply(ctx: HostContext): void {
       const dispose = scoped.webServer.register({
         kind: 'exact',
         path: '/fleet/api/briefing',
-        handler: fenced(scoped, async (request, response) => {
+        auth: 'required',
+        handler: fenced(async (request, response) => {
           if ((request.method || '').toUpperCase() !== 'POST') {
             sendJson(response, 405, { ok: false, error: 'method not allowed' })
             return
@@ -2753,7 +2756,8 @@ export function apply(ctx: HostContext): void {
       const disposeRelay = scoped.webServer.register({
         kind: 'exact',
         path: '/fleet/api/relay',
-        handler: fenced(scoped, async (request, response) => {
+        auth: 'required',
+        handler: fenced(async (request, response) => {
           if ((request.method || '').toUpperCase() !== 'POST') {
             sendJson(response, 405, { ok: false, error: 'method not allowed' })
             return
