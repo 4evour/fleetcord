@@ -122,6 +122,10 @@ bash local-dev/tests/seed-data.test                  # 必须 PASS
 - 没有产物 = 未评审，**不得声称已评审**；`fleetd watch` 会对没有 approve 产物的 MR head 推 `review-missing` 事件，`fleetd inbox` 也会列出来。
 - exit 2 = 需修改；exit 1/3 = 未验证（照样不得声称已评审）。
 
+## MR 描述门禁（硬门禁）
+
+建 MR 后**立刻**跑 `python tools\mr-lint.py --project <id> --iid <iid>`（或 `--url <MR 链接>`）：Issue 关联 / 改动小节 / 验证小节三项必须全过（exit 0）；任一失败（exit 2）按报告补描述后重跑，**不得把「请人 review」当补描述的兜底**。细则见 `docs/mr-lint.md`，全部硬门禁汇总见 `docs/hard-gates.md`。
+
 ## 任务书模板句（可直接粘贴）
 
 > 触发评审用 `<仓库对应命令>`（前端 `/frontend-code-review`、后端 `/cr-beta`）；触发后 3/5/8 分钟各查一次 MR 评论并记录回帖（出现「已开始 / 已有任务在运行」才算触发成功，没有回帖就在 3 分钟后重试一次）。
