@@ -290,4 +290,8 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
+    # Git and CI capture the CLI as UTF-8, even on Windows with a legacy code page.
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and not stream.isatty():
+            stream.reconfigure(encoding="utf-8")
     sys.exit(main())

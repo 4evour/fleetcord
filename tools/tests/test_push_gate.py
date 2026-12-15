@@ -180,6 +180,16 @@ def _output(proc):
     return (proc.stdout or "") + "\n" + (proc.stderr or "")
 
 
+def test_remote_gate_install_writes_utf8_to_legacy_windows_pipe(tmp_path):
+    env = _base_env(tmp_path, tmp_path)
+    env["PYTHONIOENCODING"] = "cp1252"
+    origin = tmp_path / "origin.git"
+    _run(["git", "init", "-q", "--bare", str(origin)], tmp_path, env, check=True)
+    installed = _run([sys.executable, str(REMOTE_GATE), "install", str(origin)], tmp_path, env)
+    assert installed.returncode == 0, _output(installed)
+    assert "远端门禁已安装" in installed.stdout
+
+
 # ---------------------------------------------------------------------------
 # allow path
 # ---------------------------------------------------------------------------
