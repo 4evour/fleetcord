@@ -17,6 +17,8 @@
         * tag pushes          -> skip
         * branch deletions    -> skip
         * no new commits      -> skip
+        * base..head has no file changes -> gate.py records a "no-diff skip"
+          and exits 0; the push is allowed and a receipt is minted as usual.
 
     ---------------------------------------------------------------------
     T412 硬门禁：绕过开关现在是「拒绝信号」，不再放行
@@ -362,9 +364,18 @@ function Invoke-Gate {
         if ($allowPush -and $protected.Count -gt 0) {
             $flags = ' allowPush=1 protected=' + (($protected | Select-Object -Unique) -join ',')
         }
+        # gate.py prints this marker only after proving with git tree equality
+        # that base..head really has no file changes. It is not a bypass switch:
+        # any diff, timeout or crash keeps the normal review exit code.
+        $noDiff = ($text -match '(?m)^gate_result=no-diff\b')
+        if ($noDiff) {
+            Write-Host "$TAG no-diff 跳过（base..head 无文件差异），按通过放行"
+        }
         Write-Host ("$TAG 通过（{0}，exit=0）" -f (Format-GateSeconds $script:Total.Elapsed.TotalSeconds))
         Write-Host ("$TAG 已签发推送回执：{0} 个 ref{1}" -f $pending.Count, $flags)
-        Write-GateLog -Kind prepush -Line ("repo=$root type=$type result=pass exit=0 elapsed=" + (Format-GateSeconds $script:Total.Elapsed.TotalSeconds) + " branches=" + ($pendingNames -join ',') + " receipts=" + $pending.Count + $flags)
+        $noDiffLog = ''
+        if ($noDiff) { $noDiffLog = ' reason=no-diff' }
+        Write-GateLog -Kind prepush -Line ("repo=$root type=$type result=pass exit=0 elapsed=" + (Format-GateSeconds $script:Total.Elapsed.TotalSeconds) + " branches=" + ($pendingNames -join ',') + " receipts=" + $pending.Count + $flags + $noDiffLog)
         return 0
     }
 
