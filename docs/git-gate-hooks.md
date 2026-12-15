@@ -1,8 +1,8 @@
 # Git 提交 / 推送门禁钩子（commit & push gate hooks）
 
 > 目的：让 `tools/gate.py` 的 review 门禁不再依赖"人记得跑"。
-> 装上之后：`git commit` 会先过快速检查（A），`git push` 会先过完整 review（B），
-> 不通过就**物理上**提交/推送不出去。
+> 对启用门禁的前后端仓库，`git commit` 触发快速检查，`git push` 触发 review。
+> 客户端不是强制边界。以下远端拦截仅适用于已部署并要求回执的接收端。
 >
 > **T412（2026-12-14）**：`--no-verify` / `SKIP_PUSH_GATE=1` 已从"跳过"改成"拒绝"。
 > 门禁通过后签发推送回执，远端 pre-receive 拒收没有回执的分支更新。
@@ -106,23 +106,7 @@ husky 的 `eslint --fix` 只在门禁通过后才跑（失败信息里已给出 
 
 空暂存区（`git commit --allow-empty`、`git commit --amend` 无改动）直接放行，不做任何检查。
 
-### 耗时实测（本机，warm cache）
-
-| 场景 | 实测 |
-|---|---|
-| 空暂存区（allow-empty）整条 `git commit` 链路 | **1.8s**（其中钩子 0.3s） |
-| 前端：eslint 1 个文件 | **1.96s** |
-| 前端：eslint 5 个文件 | **2.02s** |
-| 前端：`vitest run tests/unit`（54 文件 / 677 用例全绿） | **12s** |
-| 前端：暂存 1 个 app/** 文件 + 有 lint 错误（eslint + vitest 都跑） | **11.8s**（`commit` 全程） |
-| 后端：`gofmt -l` 5 个文件 | **0.94s** |
-| 后端：`go build ./<单个受影响包>` | **1.6s** |
-| 后端：`go build ./...`（全仓，最坏情况） | **19.6s** |
-| 后端：真实仓库 + 真实暂存 `.go`（`apiv1/account_security.go`，gofmt+go build ./apiv1） | **2.5s** |
-
-→ 常规提交落在 **2~15s**，最坏（前端改 app/** 触发全量单测；后端根目录文件触发全仓编译）≈ **20~33s**，都在 60s 预算内。
-
-### 失败输出长什么样（真实输出）
+### 失败输出示例
 
 ```
 [pre-commit] frontend 仓库，暂存 1 个文件，预算 60s
@@ -167,7 +151,7 @@ husky 的 `eslint --fix` 只在门禁通过后才跑（失败信息里已给出 
    - 设置 `SKIP_PUSH_GATE` / `SKIP_COMMIT_GATE` → 钩子 exit 1（`DENY rule=skip-env`）；
    - 能取到 `--no-verify`（`$HookArgs` / `FLEET_GIT_PUSH_ARGS` 等）→ exit 1（`DENY rule=no-verify`）；
    - 取不到时 `--no-verify` 会让本钩子根本不执行，于是**没有回执**，
-     远端 pre-receive 必然拒收（`REJECT ... no gate receipt`）；
+     要求回执的 pre-receive 未找到有效回执时拒收（`REJECT ... no gate receipt`）；
    - `main` / `dev` / `next/*` 需要 `FLEET_ALLOW_PUSH=1` 才允许直推（review 仍要过）；
    - `FLEETCORD_GATE_PRINT_CMD=1` 只打印命令并**拦截**，不再放行。
 
@@ -212,7 +196,7 @@ husky 的 `eslint --fix` 只在门禁通过后才跑（失败信息里已给出 
 
 ## 5. 怎么卸载 / 恢复
 
-### 方式一：用卸载器（推荐，会恢复备份）
+### 用卸载器恢复备份
 
 ```powershell
 python <fleet-home>\tools\gate.py --uninstall-hooks "<frontend-worktree>"
@@ -223,35 +207,6 @@ python <fleet-home>\tools\gate.py --uninstall-hooks "<backend-worktree>"
 - 文件里带 `fleetcord-gate-hook` 标记的钩子才动；
 - 有 `.bak-<时间戳>` 备份的**移回原位**（前端会恢复成 husky 的 39 字节分发器），没有备份的直接删除；
 - 从 `state/gate-hooks/repos.json` 移除该仓库。
-
-### 方式二：纯手删（不恢复备份）
-
-```powershell
-Remove-Item '<frontend-worktree>\.husky\_\pre-commit','<frontend-worktree>\.husky\_\pre-push'
-Remove-Item '%USERPROFILE%\.dsh\git-hooks\pre-commit','%USERPROFILE%\.dsh\git-hooks\pre-push'
-```
-
-手动恢复前端 husky 分发器：把 `pre-commit.bak-<时间戳>` 改回 `pre-commit`（内容就是 `. "$(dirname "$0")/h"`）。
-
-### 方式三：把 `core.hooksPath` 改回去
-
-```powershell
-# 前端：core.hooksPath 原本是 .husky/_
-git -C '<frontend-worktree>' config core.hooksPath .husky/_
-
-# 后端：core.hooksPath 继承全局配置，删掉仓库级覆盖即可回到全局值
-git -C '<backend-worktree>' config --unset core.hooksPath
-
-# 想看/改全局值（注意：改全局会影响本机所有没覆盖它的仓库）
-git config --global --get core.hooksPath
-git config --global --unset core.hooksPath
-```
-
-> 注意：**不要**为了绕过门禁去改 `core.hooksPath`，那会让 husky 一起失效。
-> 只跳过一次用 `SKIP_*`，只在单个仓库关闭用 `fleetcord.gateHooks=false`。
-
----
-
 
 ## 6. 已知风险 / 边界
 
@@ -273,8 +228,7 @@ git config --global --unset core.hooksPath
    回退时性能略差（启动 ~0.3s），但功能一致。
 5. **门禁脚本自身出错 → fail-open**：打印警告并放行（日志 `result=error-failopen`）。这是为了避免一个脚本 bug
    让全机器都提交不了；如果要反过来（出错即拦），把 `tools/precommit-gate.ps1` 末尾 catch 里的 `$code = 0` 改成 1。
-6. **pre-push 依赖 `D:\local-review\review.py`** 与 `python` 在 PATH 里；缺失时脚本会打印"找不到…跳过"并放行
-   （同 fail-open 取舍）。`gate.py --timeout-min 25` 超时按失败拦。
+6. **pre-push 依赖 Python 和 `tools/gate.py`**。找不到它们时客户端会警告并放行；评审程序返回非零时拦截。`gate.py --timeout-min 25` 超时按失败拦。
 7. **`git push --dry-run` 也会跑 pre-push**（实测确认），所以 dry-run 不是"零成本"验证：无新提交/只推 tag 时不跑 review，
    有真实新提交时 dry-run 也会触发完整 review。调试用 `FLEETCORD_GATE_PRINT_CMD=1`。
 8. **链式钩子的顺序**：先门禁、后 husky。门禁失败时 husky 的 `eslint --fix` 不会执行；修复建议里已经给了 `npx eslint --fix`。
@@ -283,19 +237,14 @@ git config --global --unset core.hooksPath
    重新 `--install-hooks` 即可。
 10. **中文与编码**：两个 `.ps1` 保存为 **UTF-8 with BOM**（Windows PowerShell 5.1 必须）；
     输出被重定向（CI / agent 抓取）时脚本会把 `[Console]::OutputEncoding` 切到 UTF-8，真实终端保持系统代码页。
-11. 本仓库约定：**安装器只写钩子文件与注册表**，不 commit / 不 push 业务仓库；验证用的临时文件（`app/utils/gate-probe.ts`）
-    与后端空提交都已即时还原。
-12. **存量未格式化文件是真实债务**：`<backend-worktree>\main.go` 的 import 顺序本来就不符合 `gofmt`
-    （`gofmt -d main.go` 会要求把 `<internal-module>/...` 排到 `github.com/gogf/...` 前面）。一旦某笔提交暂存了 `main.go`，
-    门禁会如实拦下并给 `gofmt -w main.go` 的建议。想提前清账：对暂存文件跑一次 `gofmt -w`。
-13. **gofmt 查的是工作区内容（按 LF 归一化后）**：极端情况下"部分暂存"（`git add -p` 只暂存一部分）时，查到的是工作区版本，
+11. **gofmt 查的是工作区内容（按 LF 归一化后）**：极端情况下"部分暂存"（`git add -p` 只暂存一部分）时，查到的是工作区版本，
     可能与将要提交的 blob 有差异；`.go` 文件很少这么用，先记在这里。
-14. **T412：`--no-verify` 的真正防线在远端**：git 不把 `push` 的 argv 传给钩子，且 `--no-verify` 会让 pre-push 完全不执行。
+12. **T412：`--no-verify` 的真正防线在远端**：git 不把 `push` 的 argv 传给钩子，且 `--no-verify` 会让 pre-push 完全不执行。
     客户端能取到就拒（`DENY rule=no-verify`），取不到时靠"没有回执 → 远端 pre-receive 拒收"。
     因此**只装了客户端钩子、没装远端 pre-receive 的仓库/远端，仍可能被 `--no-verify` 推上去**（见 `docs/hard-gates.md` 1.1）。
-15. **回执 key 是同一台机器的信任边界**：`%FLEETCORD_HOME%\state\gate-hooks\receipt.key` 本机可读，能读 key 的人可以伪造回执；
+13. **回执 key 是同一台机器的信任边界**：`%FLEETCORD_HOME%\state\gate-hooks\receipt.key` 本机可读，能读 key 的人可以伪造回执；
     真实 GitLab 远端读不到本机 state，要么在服务器上部署 pre-receive 并同步 key，要么由服务端分支保护 + pipeline/AICR 兜底。
-16. **T412 的拒绝规则先于 fail-open**：`SKIP_*` / `--no-verify` / 保护分支三条在脚本最前面判断，脚本后面的异常兜底
+14. **T412 的拒绝规则先于 fail-open**：`SKIP_*` / `--no-verify` / 保护分支三条在脚本最前面判断，脚本后面的异常兜底
     (`result=error-failopen`) 不会把它们放行。
 
 ---
@@ -319,7 +268,7 @@ git -C "<backend-worktree>"         rev-parse --path-format=absolute --git-path 
 python <fleet-home>\tools\gate.py --uninstall-hooks "<frontend-worktree>"
 python <fleet-home>\tools\gate.py --uninstall-hooks "<backend-worktree>"
 
-# T412 推送门禁回归（7 条用例）
+# T412 推送门禁回归
 python -m pytest tools\tests\test_push_gate.py -q
 
 # 远端 pre-receive（本地 bare / 自建远端）：装一次 / 看状态 / 卸

@@ -28,9 +28,7 @@
 
 ## 1.1 推送绕过检测与远端回执（T412）
 
-背景：上周用 `git push --no-verify` + `SKIP_PUSH_GATE=1` 可以静默绕过 pre-push，
-未过本地评审的提交进了远端 MR。T412 把这两条路都堵死：客户端**拒绝**绕过开关，
-远端 **pre-receive** 拒收没有门禁回执的分支更新。
+以下远端规则适用于已安装 pre-receive、共享回执存储且要求回执的 bare 仓库。托管平台使用平台的分支保护和必需检查。
 
 ### 规则清单
 
@@ -46,8 +44,7 @@
 
 > 关于「命令行含 `--no-verify`（能取到则判断，取不到则跳过）」：
 > git 不会把 `push` 的 argv 传给钩子，而且 `--no-verify` 会让客户端钩子**完全不执行**，
-> 所以任何客户端脚本都不可能"看见"它。T412 的做法是把这一点变成结构性保证：
-> 没有执行门禁就没有回执，远端一定拒收。**不是检测不到就放行。**
+> 所以此时客户端不会签发新回执。接收端只有在策略要求回执、且没有匹配的有效回执时才会拒收该更新。
 
 ### 回执（receipt）是什么
 
@@ -56,7 +53,7 @@
 - 内容是 `repo / branch / old / new / result / allowPush / iat / exp / mac`，
   `mac` = HMAC-SHA256（key：`%FLEETCORD_HOME%\state\gate-hooks\receipt.key`）；
 - 默认 30 分钟有效；验签失败、过期、ref 对不上、`result != pass` 都会被远端拒收；
-- 回执只在**门禁真的 exit 0** 时签发；tag 推送、删分支、无新提交不产生回执也不需要回执。
+- 回执只在**门禁真的 exit 0** 时签发；tag 推送、删分支不需要回执。若分支更新没有新提交，客户端不签发新回执，但接收端仍按策略验收。
 
 ### 远端 pre-receive：安装一次（本地 bare / 自建远端）
 
@@ -87,7 +84,7 @@ python tools\remote-gate.py uninstall <bare>
 > 真实 GitLab 远端：pre-receive 需要部署在**服务器**上，且要能读到同一把回执 key。
 > 若做不到（key 只在本机），远端这一层就退化为"服务端分支保护 + 必须的
 > pipeline/AICR"，客户端 T412 规则仍然生效，但 `--no-verify` 到真实远端的
-> 最终防线是服务端保护规则。见 `state/gate-hardening-report.md` 的「残留缺口」。
+> 最终防线是服务端保护规则。
 
 ### 允许的例外（白名单）
 
@@ -98,8 +95,7 @@ python tools\remote-gate.py uninstall <bare>
 | tag 推送 / 删分支 / 无新提交 | 不跑 review | 不产生新的代码路径（原有行为） |
 | `FLEETCORD_GATE_PRINT_CMD=1` | 调试 | 只打印命令并**拦截**，不再放行 |
 
-> 结论：**没有任何环境变量可以静默跳过推送门禁。** 要停用必须显式改仓库配置
-> 或卸载远端门禁，而且这两件事都会留下可见痕迹。
+> 客户端只在适用的仓库运行完整评审，且部分异常会放行。切勿将客户端钩子视为服务端分支保护的替代品。
 
 ## 1.2 临时关闭（含风险）
 
@@ -117,10 +113,9 @@ python tools\remote-gate.py uninstall <bare>
 
 | 项 | 内容 |
 |---|---|
-| 判据 | 描述里出现 `Relates to` / `Closes` / `Fixes` 等关联词 + `#<数字>`，或 `Projects_MGMT/... #<数字>`；只写 `#4072`、只贴 issue 链接都不算 |
+| 判据 | 描述里出现 `Relates to` / `Closes` / `Fixes` 等关联词 + `#<数字>`，或 `Projects_MGMT/... #<数字>`；只写 `#42`、只贴 issue 链接都不算 |
 | 命令 | `python tools\mr-lint.py --project <id> --iid <iid>`（或 `--url <MR 链接>`）→ 检查项 `issue-link` 必须 PASS |
 | 失败处理 | 加一行 `Relates to Projects_MGMT/<repo>#<issue>` 或 `Closes #<issue>`，重跑至 exit 0 |
-| 背景 | `!571` 初次提交时没有任何 Issue 关联，靠人事后指出；这条现在自动校验 |
 
 ## 3. MR 描述：必要章节与标题
 
@@ -155,9 +150,8 @@ python tools\remote-gate.py uninstall <bare>
 ## 验证与回归
 
 ```powershell
-# 自动化用例（7 条，含“设置 SKIP_PUSH_GATE 拒绝”与“正常通过放行”）
+# 自动化用例（含“设置 SKIP_PUSH_GATE 拒绝”与“正常通过放行”）
 python -m pytest tools/tests/test_push_gate.py -q
-
 ```
 
 ## 相关文档

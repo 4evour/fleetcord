@@ -12,19 +12,19 @@
 
 ```powershell
 # 按项目 id / iid
-python tools\mr-lint.py --project 2160 --iid 571
+python tools\mr-lint.py --host gitlab.example.com --project 12 --iid 7
 
 # 按完整 project path
-python tools\mr-lint.py --project fofa/core/frontend/fofa-frontend-v5 --iid 571
+python tools\mr-lint.py --host gitlab.example.com --project acme/apps/web --iid 7
 
 # 按 MR 链接（/ -/merge_requests/<iid> 都认）
-python tools\mr-lint.py --url https://git.gobies.org/fofa/core/frontend/fofa-frontend-v5/-/merge_requests/571
+python tools\mr-lint.py --url https://gitlab.example.com/acme/apps/web/-/merge_requests/7
 
 # 机器可读
-python tools\mr-lint.py --project 784 --iid 1275 --json
+python tools\mr-lint.py --host gitlab.example.com --project 13 --iid 8 --json
 ```
 
-- token 复用现有取法：从 `git -C <repo> remote get-url origin` 的凭据里提取（同 `tools/aicr-watch.py`），前端项目在同 host 上自动复用；`--repo` 可指定别的仓库，`--host` 可覆盖 host。**token 不会被打印**，也不进 JSON。
+- 示例域名、路径和编号均为占位值，请替换为自己的 GitLab 实例和项目。只对可信实例使用 `--repo` 指定本地仓库；不要在命令或报告里粘贴凭据。
 - **只读**：只调用 `GET /api/v4/projects/:id/merge_requests/:iid`，不修改描述、不评论、不改状态。
 
 ## 检查项与判定规则
@@ -44,7 +44,7 @@ python tools\mr-lint.py --project 784 --iid 1275 --json
 - **不认**：`都测过了`、`见截图`、`没问题`（没有可复核的命令或结果）。
 - `## 未验证` 不算验证小节；`## 无头浏览器验证结果（Playwright Chromium）` 算（`无头` 不是「未验证」）。
 
-**Issue 关联不认什么：** 只写 `#4072`、只贴 `https://…/-/issues/4072`、`关联需求单：<url>` 都不算，必须带关联词（或 `Projects_MGMT/... #n` 形式）。这是历史 MR 被拦下的原因。
+**Issue 关联不认什么：** 只写 `#42`、只贴 `https://…/-/issues/42`、`关联需求单：<url>` 都不算，必须带关联词（或 `Projects_MGMT/... #n` 形式）。
 
 > 口径边界：改动小节只认 `改动` / `变更` / `改了什么`。`## 修改内容` 目前**不认**——按门禁口径请改成三者之一；这是有意严格，避免「小节名字对、内容随便」的擦边。
 
@@ -55,7 +55,7 @@ python tools\mr-lint.py --project 784 --iid 1275 --json
 ```text
 必须项（3）
   [PASS] 关联 Issue     描述里有 Relates to / Closes / Fixes + #<数字>，或 Projects_MGMT/... #<数字>
-         证据：Relates to Projects_MGMT/featuredesign#4072
+         证据：Relates to Projects_MGMT/sample#42
   ...
 结论：PASS — 必须项 3/3 通过，建议项 2/2 通过（exit 0）
 ```
@@ -77,11 +77,11 @@ python tools\mr-lint.py --project 784 --iid 1275 --json
 ```markdown
 ## 关联 Issue
 
-Relates to Projects_MGMT/featuredesign#4072
+Relates to Projects_MGMT/sample#42
 
 ## 改了什么
 
-- `app/components/.../Xxx.vue`：证书区在受限 / 读取失败时显示对应提示
+- `app/components/.../Xxx.vue`：详情区在受限 / 读取失败时显示对应提示
 
 ## 验证
 
@@ -93,13 +93,12 @@ Relates to Projects_MGMT/featuredesign#4072
 - 本轮不处理 xxx；确实没有就写「无」
 ```
 
-标题写成 `fix(result): 证书区区分受限与读取失败 (#4072)`，不要只写 `fix`。
-
+标题写成 `fix(result): 详情区区分受限与读取失败 (#42)`，不要只写 `fix`。
 
 ## 未覆盖的风险
 
 - **只查形式，不查真假**：描述写了 `## 改了什么` / 验证命令，不代表内容与 diff 一致；内容真实性仍靠本地 review 与 AICR。
-- **不校验 Issue 归属**：不判断 `#4072` 是否与本 MR 同一需求、是否 closed、是否属于 `Projects_MGMT` 下正确项目；双向关联（Issue 的 `related_merge_requests`）仍需按 `docs/mr-aicr-protocol.md` ④ 的命令核。
+- **不校验 Issue 归属**：不判断 `#42` 是否与本 MR 同一需求、是否 closed、是否属于 `Projects_MGMT` 下正确项目；双向关联（Issue 的 `related_merge_requests`）仍需按 `docs/mr-aicr-protocol.md` ④ 的命令核。
 - **不校验截图/流水线**：截图可访问性、pipeline 绿不绿不在本工具范围。
 - **跨行关联不认**：关键字一行、`#<n>` 在下一行时不通过（`Projects_MGMT/... #n` 形式可覆盖常见写法）。
 - **口径严格的历史误判**：老 MR 用 `## 修改内容` 会被判缺小节；按本门禁请统一成 `改动/变更/改了什么`。

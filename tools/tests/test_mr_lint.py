@@ -26,11 +26,11 @@ def verdict(description, title="feat(scope): 一句话说清改动 (#1)"):
 
 GOOD = """## 关联 Issue
 
-Relates to Projects_MGMT/featuredesign#4072
+Relates to Projects_MGMT/sample#42
 
 ## 改了什么
 
-- `a.vue`：证书区显示受限提示
+- `a.vue`：详情区显示受限提示
 
 ## 验证
 
@@ -62,13 +62,13 @@ def test_empty_description_fails_all_must_checks_with_exit_2():
 
 
 @pytest.mark.parametrize("line", [
-    "Closes #4072",
-    "Fixes #4072",
-    "fixes #4072 and #4073",
-    "Relates to #4072",
-    "Relates to Projects_MGMT/featuredesign#4072",
-    "Projects_MGMT/featuredesign #4072",
-    "参见 Projects_MGMT/featuredesign#4072",
+    "Closes #42",
+    "Fixes #42",
+    "fixes #42 and #43",
+    "Relates to #42",
+    "Relates to Projects_MGMT/sample#42",
+    "Projects_MGMT/sample #42",
+    "参见 Projects_MGMT/sample#42",
 ])
 def test_issue_link_accepted_forms(line):
     checks, _ = verdict("## 关联\n\n%s\n" % line + GOOD.split("## 改了什么")[1])
@@ -76,9 +76,9 @@ def test_issue_link_accepted_forms(line):
 
 
 @pytest.mark.parametrize("line", [
-    "见 #4072",
-    "https://git.gobies.org/Projects_MGMT/featuredesign/-/issues/4072",
-    "关联需求单：https://git.gobies.org/Projects_MGMT/featuredesign/-/issues/4072",
+    "见 #42",
+    "https://gitlab.example.com/Projects_MGMT/sample/-/issues/42",
+    "关联需求单：https://gitlab.example.com/Projects_MGMT/sample/-/issues/42",
     "Closes the bug",  # keyword but no issue number
 ])
 def test_issue_link_rejected_forms(line):
@@ -171,7 +171,7 @@ def test_bare_titles_warn(title):
 
 
 @pytest.mark.parametrize("title", [
-    "fix(result): 证书区区分受策略限与读取失败 (#4072)",
+    "fix(result): 详情区区分受限与读取失败 (#42)",
     "feat: 增加导出",
     "fix: 修复导出按钮",
 ])
@@ -181,11 +181,11 @@ def test_descriptive_titles_pass(title):
 
 
 @pytest.mark.parametrize("url, project, iid", [
-    ("https://git.gobies.org/fofa/core/frontend/fofa-frontend-v5/-/merge_requests/571",
-     "fofa/core/frontend/fofa-frontend-v5", "571"),
-    ("https://git.gobies.org/fofa/core/backend/backend/-/merge_requests/1275#note_1",
-     "fofa/core/backend/backend", "1275"),
-    ("https://git.gobies.org/group/proj/merge_requests/7", "group/proj", "7"),
+    ("https://gitlab.example.com/acme/apps/web/-/merge_requests/7",
+     "acme/apps/web", "7"),
+    ("https://gitlab.example.com/acme/services/api/-/merge_requests/8#note_1",
+     "acme/services/api", "8"),
+    ("https://gitlab.example.com/group/proj/merge_requests/7", "group/proj", "7"),
 ])
 def test_parse_mr_url(url, project, iid):
     _, parsed_project, parsed_iid = mr_lint.parse_mr_url(url)
@@ -195,7 +195,7 @@ def test_parse_mr_url(url, project, iid):
 
 def test_parse_mr_url_rejects_non_mr_url():
     with pytest.raises(RuntimeError):
-        mr_lint.parse_mr_url("https://git.gobies.org/group/proj/-/issues/7")
+        mr_lint.parse_mr_url("https://gitlab.example.com/group/proj/-/issues/7")
 
 
 def test_clean_url_never_echoes_credentials():
