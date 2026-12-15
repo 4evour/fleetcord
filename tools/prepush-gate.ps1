@@ -22,6 +22,13 @@
         SKIP_PUSH_GATE=1                       skip this push (prints one line)
         git config fleetcord.gateHooks false   skip for this repository
         FLEETCORD_GATE_PRINT_CMD=1             print the command instead of running it
+
+    IMPORTANT: this file must stay UTF-8 **with BOM** (see gate-hook-common.ps1).
+    Windows PowerShell 5.1 decodes a BOM-less .ps1 with the ANSI code page (936
+    on this host); a full-width char such as '）' left dangling then swallows the
+    following closing quote, and the hook dies with
+        Unexpected token '$TAG' in expression or statement.
+    gate.py --install-hooks re-adds the BOM if it ever goes missing.
 #>
 [CmdletBinding()]
 param(
