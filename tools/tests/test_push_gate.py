@@ -58,6 +58,9 @@ FAKE_GATE = textwrap.dedent(
     """\
     import os
     import sys
+    marker = os.environ.get("FAKE_GATE_MARKER")
+    if marker:
+        print(marker)
     sys.exit(int(os.environ.get("FAKE_GATE_EXIT", "0")))
     """
 )
@@ -104,7 +107,7 @@ def _base_env(tmp_path, fake_home):
         "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX",
         "SKIP_PUSH_GATE", "SKIP_COMMIT_GATE", "FLEET_ALLOW_PUSH",
         "FLEET_NO_VERIFY", "FLEETCORD_GATE_PRINT_CMD", "FLEET_GIT_PUSH_ARGS",
-        "GIT_PUSH_ARGS", "FLEET_GIT_ARGS", "FAKE_GATE_EXIT",
+        "GIT_PUSH_ARGS", "FLEET_GIT_ARGS", "FAKE_GATE_EXIT", "FAKE_GATE_MARKER",
     }
     for key in list(env):
         if key in drop or key.startswith("SKIP_"):
@@ -253,6 +256,29 @@ def test_gate_failure_blocks_push(sandbox):
     assert proc.returncode != 0, out
     assert "review_exit=2" in out, out
     assert _remote_sha(sandbox.origin, "refs/heads/feature/gate-test", sandbox.env) == ""
+
+
+def test_gate_unreviewed_exit3_blocks_push(sandbox):
+    proc = push(sandbox, "origin", "feature/gate-test",
+                extra_env={"FAKE_GATE_EXIT": "3"})
+    out = _output(proc)
+    assert proc.returncode != 0, out
+    assert "review_exit=3" in out, out
+    assert _remote_sha(sandbox.origin, "refs/heads/feature/gate-test", sandbox.env) == ""
+
+
+def test_no_diff_pass_is_marked_in_prepush_log(sandbox):
+    proc = push(sandbox, "origin", "feature/gate-test",
+                extra_env={
+                    "FAKE_GATE_MARKER": "gate_result=no-diff base=%s head=%s reason=base..head 无文件差异"
+                    % ("a" * 40, _head(sandbox.work, sandbox.env)),
+                })
+    out = _output(proc)
+    assert proc.returncode == 0, out
+    assert "no-diff" in out, out
+    log = sandbox.fake / "state" / "gate-hooks" / "prepush.log"
+    text = log.read_text(encoding="utf-8")
+    assert "result=pass" in text and "reason=no-diff" in text, text
 
 
 # ---------------------------------------------------------------------------

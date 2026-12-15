@@ -20,12 +20,17 @@ shared `~/.dsh/git-hooks`, ...). Existing hooks are backed up, never silently
 dropped.
 
 Exit code is review.py's exit code (0 approve, 2 request_changes/prelint fail,
-3 not reviewed), so callers keep the existing behaviour.
+3 not reviewed), so callers keep the existing behaviour. The one gate-owned
+success case is a base..head range with identical git trees: it is recorded as
+``no-diff-skip`` (head/base/time/reason) and exits 0 without calling review.py.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
+import importlib.util
+import io
 import json
 import os
 import re
@@ -33,6 +38,7 @@ import shutil
 import subprocess
 import sys
 from datetime import datetime
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -433,6 +439,188 @@ def is_ancestor(repo: str, old: str, new: str) -> bool:
     ).returncode == 0
 
 
+def _git_capture(repo: str, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", "-C", repo] + list(args), capture_output=True, text=True,
+        encoding="utf-8", errors="replace",
+    )
+
+
+def _git_line(repo: str, *args: str) -> str:
+    proc = _git_capture(repo, *args)
+    if proc.returncode != 0:
+        return ""
+    out = (proc.stdout or "").strip()
+    return out.splitlines()[0].strip() if out else ""
+
+
+def same_git_tree(repo: str, base: str, head: str) -> bool:
+    """True only when both revs resolve to the exact same git tree.
+
+    Tree equality is the strict local definition of "base..head has no file
+    changes": content, mode and submodule pointer changes all show up in the
+    tree. Any resolution failure means "not proven no-diff", so callers keep
+    the normal review path.
+    """
+    if not base or not head:
+        return False
+    base_tree = _git_line(repo, "rev-parse", "--verify", "--quiet", base + "^{tree}")
+    head_tree = _git_line(repo, "rev-parse", "--verify", "--quiet", head + "^{tree}")
+    return bool(base_tree and head_tree and base_tree == head_tree)
+
+
+def _ref_exists(repo: str, name: str) -> bool:
+    return bool(_git_line(repo, "rev-parse", "--verify", "--quiet", name + "^{commit}"))
+
+
+def _merge_base(repo: str, ref: str, head: str) -> str:
+    return _git_line(repo, "merge-base", ref, head)
+
+
+def auto_base_fallback(repo: str, head: str) -> str:
+    """Mirror review.py's --base auto fallback when no MR metadata is used."""
+    for name in ("origin/HEAD", "origin/dev", "origin/main", "origin/master"):
+        if not _ref_exists(repo, name):
+            continue
+        merged = _merge_base(repo, name, head)
+        if merged:
+            return merged
+    current = _git_line(repo, "rev-parse", "--abbrev-ref", "HEAD")
+    for name in ("master", "main", "dev"):
+        if name == current or not _ref_exists(repo, name):
+            continue
+        merged = _merge_base(repo, name, head)
+        if merged:
+            return merged
+    return ""
+
+
+def _origin_may_have_mr(repo: str) -> bool:
+    """Conservative check: a real remote could give review.py MR metadata."""
+    url = _git_line(repo, "remote", "get-url", "origin")
+    if not url or url.lower().startswith("file://"):
+        return False
+    return bool(re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", url)
+                or re.match(r"^[^/\\]+@[^:]+:", url))
+
+
+def _load_review_module():
+    """Import review.py read-only so the precheck uses its exact base resolver.
+
+    review.py is the authority for ``--base auto`` (open MR base_sha / target
+    branch / origin fallback). Reusing it avoids inventing a second, subtly
+    different baseline and skipping a diff the real review would have seen.
+    An import failure is non-fatal: the caller falls back to the local mirror
+    above, and the normal review run still decides.
+    """
+    try:
+        spec = importlib.util.spec_from_file_location("_fleetcord_review_for_gate", REVIEW)
+        if spec is None or spec.loader is None:
+            return None
+        module = importlib.util.module_from_spec(spec)
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            spec.loader.exec_module(module)
+        return module
+    except (Exception, SystemExit):
+        return None
+
+
+def resolve_auto_base(repo: str, head: str) -> str:
+    """Resolve the same baseline review.py would use for --base auto."""
+    module = _load_review_module()
+    if module is not None:
+        try:
+            common, _receipt = module.load_upstream()
+            args = argparse.Namespace(
+                no_context=False, mr=None, base="auto", since=None, full_mr=False,
+            )
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                context = module.resolve_mr_context(args, Path(repo), common)
+                resolver = getattr(module, "resolve_auto_base", None)
+                if resolver is not None:
+                    base, _origin = resolver(Path(repo), common, head, context)
+                else:
+                    base, _origin, _mode = module.resolve_base(
+                        args, Path(repo), common, head, context,
+                    )
+            if base:
+                return base
+        except (Exception, SystemExit):
+            pass
+    # If review.py could not be consulted and this origin looks like a real
+    # MR host, do not guess a baseline: let the normal review run decide (its
+    # exit-3 no-diff message is still verified by review_log_no_diff_base).
+    if _origin_may_have_mr(repo):
+        return ""
+    return auto_base_fallback(repo, head)
+
+
+_NO_DIFF_IN_LOG = re.compile(
+    r"base\.\.head\s*没有差异[（(]([0-9a-fA-F]{7,40})\.\.([0-9a-fA-F]{7,40})[)）]"
+)
+
+
+def review_log_no_diff_base(log_path: str, repo: str, head: str) -> str:
+    """Rescue exit 3 only when review.py itself proved the range is empty.
+
+    This is a safety net for the precheck (for example, review.py resolved a
+    different MR baseline between the precheck and the real run). The message
+    is trusted only after the reported base resolves locally and its tree
+    equals the current head; a timeout/crash has no such message, and a stale
+    or different-head message is rejected.
+    """
+    try:
+        with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        return ""
+    matches = _NO_DIFF_IN_LOG.findall(text)
+    if not matches:
+        return ""
+    base_short, head_short = matches[-1]
+    if not head.lower().startswith(head_short.lower()):
+        return ""
+    base = _git_line(repo, "rev-parse", "--verify", "--quiet", base_short + "^{commit}")
+    if not base or not same_git_tree(repo, base, head):
+        return ""
+    return base
+
+
+def record_no_diff(repo: str, key: str, base: str, head: str, branch: str,
+                   mode: str, log_path: str, source: str) -> None:
+    """Persist an explicit no-diff skip as a state record plus an audit line."""
+    at = datetime.now().isoformat(timespec="seconds")
+    data = load()
+    previous = (data.get(key) or {}).get("head")
+    entry = {
+        "head": head,
+        "base": base,
+        "at": at,
+        "branch": branch,
+        "exit": 0,
+        "mode": mode,
+        "result": "no-diff-skip",
+        "skipped": True,
+        "reason": "base..head 无文件差异（git tree 相同），无内容可评审",
+        "source": source,
+    }
+    if previous and previous != head:
+        entry["previousHead"] = previous
+    data[key] = entry
+    save(data)
+    try:
+        os.makedirs(os.path.dirname(log_path), exist_ok=True)
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write(
+                "%s repo=%s branch=%s base=%s head=%s mode=%s "
+                "result=no-diff-skip source=%s reason=base..head无文件差异\n"
+                % (at, repo, branch, base, head, mode, source)
+            )
+    except OSError:
+        pass
+    print("gate_result=no-diff base=%s head=%s reason=base..head 无文件差异" % (base, head))
+
+
 def main() -> int:
     argv = list(sys.argv[1:])
     if argv and argv[0] in ("install-hooks", "uninstall-hooks"):
@@ -506,6 +694,24 @@ def main() -> int:
             return 0
         return 0
     incremental = bool(last) and not args.full and is_ancestor(repo, last, head)
+
+    # A commit whose tree equals the review baseline has nothing to review.
+    # review.py reports that as exit 3 ("base..head 没有差异"), which the
+    # pre-push hook would otherwise treat as "not reviewed". Prove the empty
+    # range locally first, record it explicitly, and let the gate pass. A real
+    # timeout/crash/other exit 3 never satisfies this check and still blocks.
+    if not args.dry_run:
+        nodiff_base = last if incremental else resolve_auto_base(repo, head)
+        if nodiff_base and same_git_tree(repo, nodiff_base, head):
+            mode_label = "incremental" if incremental else "full"
+            print("mode=%s %s" % (mode_label,
+                                  ("since %s" % last[:8]) if incremental else "base auto"))
+            print("out=%s" % out)
+            record_no_diff(repo, key, nodiff_base, head, branch_of(repo),
+                           mode_label, log, "precheck")
+            print("review_exit=0 log=%s" % log)
+            return 0
+
     if incremental:
         cmd += ["--since", last]
     else:
@@ -520,6 +726,17 @@ def main() -> int:
     print("out=%s" % out)
     with open(log, "w", encoding="utf-8") as fh:
         rc = subprocess.call(cmd, stdout=fh, stderr=subprocess.STDOUT)
+
+    if rc == 3 and not args.dry_run:
+        rescued = review_log_no_diff_base(log, repo, head)
+        if rescued:
+            mode_label = "incremental" if incremental else "full"
+            print("review_exit=3 但 review.py 已确认 base..head 无文件差异；按 no-diff 跳过")
+            print("out=%s" % out)
+            record_no_diff(repo, key, rescued, head, branch_of(repo),
+                           mode_label, log, "review-log")
+            print("review_exit=0 log=%s" % log)
+            return 0
 
     # Record the head only when the review actually ran to a verdict (0 approve,
     # 2 request_changes). Exit 3 means it never reviewed, so the next run must
