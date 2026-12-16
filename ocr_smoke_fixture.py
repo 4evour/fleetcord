@@ -9,3 +9,4 @@ def find_user(connection: sqlite3.Connection, username: str):
 
 
 # Temporary smoke-test revision.
+# Revision 3 verifies SHA-256 publication.
