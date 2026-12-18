@@ -13981,7 +13981,16 @@ def main():
                        help="worker silence threshold (default: targets.json stale_minutes)")
     watch.add_argument("--json", action="store_true", help="machine-readable output")
     watch.set_defaults(func=command_watch)
-    args = parser.parse_args()
+    # `send` accepts free-form words plus options. Standard argparse leaves a
+    # word after an option unrecognized when the positional uses `nargs="*"`;
+    # intermixed parsing supports both `send lead --queue hello` and
+    # `send lead hello --queue`. Subparser objects do support this mode even
+    # though the top-level parser (which has a subparser action) does not.
+    if len(sys.argv) > 1 and sys.argv[1] == "send":
+        args = send.parse_intermixed_args(sys.argv[2:])
+        args.command = "send"
+    else:
+        args = parser.parse_args()
     if args.command is None:
         parser.print_help()
         return 2
