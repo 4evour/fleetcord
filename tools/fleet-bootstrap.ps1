@@ -160,12 +160,20 @@ $LegacyMonitorPidfile = Join-Path $AuditDir "health-monitor.pid"
 $LogDir = Join-Path $FleetHome "logs"
 
 $Python = $null
+$workingPython = $null
 $pythonCommands = @(Get-Command python.exe -All -ErrorAction SilentlyContinue)
 $pythonCommands += @(Get-Command python -All -ErrorAction SilentlyContinue)
 foreach ($candidate in $pythonCommands) {
     if ([string]::IsNullOrEmpty($candidate.Source)) { continue }
     try {
         & $candidate.Source -c "import sys" 2>$null | Out-Null
+        if ($LASTEXITCODE -ne 0) { continue }
+        if ([string]::IsNullOrEmpty($workingPython)) {
+            $workingPython = $candidate.Source
+        }
+        # Fleet needs zstandard for session logs; prefer an interpreter that
+        # has it rather than stopping at the first runnable one.
+        & $candidate.Source -c "import zstandard" 2>$null | Out-Null
         if ($LASTEXITCODE -eq 0) {
             $Python = $candidate.Source
             break
@@ -175,6 +183,7 @@ foreach ($candidate in $pythonCommands) {
         # candidates; try the next Python on PATH.
     }
 }
+if ([string]::IsNullOrEmpty($Python)) { $Python = $workingPython }
 $specs = @(
     [pscustomobject]@{
         Name = "parse-reports"
@@ -210,8 +219,14 @@ if (-not (Test-Path -LiteralPath $VendoredWinspawn -PathType Leaf)) {
     $failed += "dependency-missing:winspawn.py"
 }
 if (-not [string]::IsNullOrEmpty($Python)) {
-    & $Python -c "import zstandard" 2>$null | Out-Null
-    if ($LASTEXITCODE -ne 0) { $failed += "python-missing-zstandard" }
+    $hasZstandard = $false
+    try {
+        & $Python -c "import zstandard" 2>$null | Out-Null
+        $hasZstandard = ($LASTEXITCODE -eq 0)
+    } catch {
+        $hasZstandard = $false
+    }
+    if (-not $hasZstandard) { $failed += "python-missing-zstandard" }
 }
 
 # Serialize the check+start window against another bootstrap (logon task plus a
