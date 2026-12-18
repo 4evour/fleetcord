@@ -160,13 +160,21 @@ $LegacyMonitorPidfile = Join-Path $AuditDir "health-monitor.pid"
 $LogDir = Join-Path $FleetHome "logs"
 
 $Python = $null
-$command = Get-Command python.exe -ErrorAction SilentlyContinue
-if ($null -ne $command) { $Python = $command.Source }
-if ([string]::IsNullOrEmpty($Python)) {
-    $command = Get-Command python -ErrorAction SilentlyContinue
-    if ($null -ne $command) { $Python = $command.Source }
+$pythonCommands = @(Get-Command python.exe -All -ErrorAction SilentlyContinue)
+$pythonCommands += @(Get-Command python -All -ErrorAction SilentlyContinue)
+foreach ($candidate in $pythonCommands) {
+    if ([string]::IsNullOrEmpty($candidate.Source)) { continue }
+    try {
+        & $candidate.Source -c "import sys" 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            $Python = $candidate.Source
+            break
+        }
+    } catch {
+        # Skip the Microsoft Store app-execution alias and other non-working
+        # candidates; try the next Python on PATH.
+    }
 }
-
 $specs = @(
     [pscustomobject]@{
         Name = "parse-reports"
