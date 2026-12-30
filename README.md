@@ -113,6 +113,10 @@ python tools/fleet_targets.py init      # 写到 fleetd watch 读取的 state �
 
 合并后「代码改了但没生效」多半是漏了重启 watch / 重装 bundle / 本地重新 init；逐项清单见 [docs/change-flow.md](docs/change-flow.md)。
 
+### 新会话模型轮转（DSH 插件）
+
+插件在 `agent/created` 时给全新普通顶层会话选区级模型（`agent.model.select`），不修改全局默认模型：默认候选池为 `[fi, opencode-go-2]`，从第 2 项开始轮转，配置在 `$DSH_HOME/dsh-fleet/model-balancer.json`，改完下一个新会话生效。模板见 [examples/model-balancer.example.json](examples/model-balancer.example.json)，细节与只读状态端点 `/fleet/api/model-balancer` 见 [packages/fleetcord/README.md](packages/fleetcord/README.md#新会话模型轮转)。
+
 ## 范围与状态
 
 v0.1 有意保持窄：
@@ -121,7 +125,7 @@ v0.1 有意保持窄：
 - ✅ 只读 GitLab Tracker（MR / pipeline / head 关系）
 - ✅ `null`-free 的纯文件内核：没有 DSH 也能 `report` / `overview` / `brief` / `gc`
 - ⏳ GitHub Tracker、其它 runtime（Claude Code / Codex）、subprocess Runner：roadmap
-- ❌ 不重造 agent loop，不管模型，不自动批准权限
+- ❌ 不重造 agent loop，不自动批准权限；全局默认模型仍由 DSH 配置管理，插件只给新会话写会话级选择
 
 ## 隐私
 

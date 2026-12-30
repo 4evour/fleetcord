@@ -7,6 +7,7 @@
 | `config.json` | CLI 配置：状态目录、DSH runner、只读 Tracker、评审脚本 | `~/.config/fleetcord/config.json` |
 | `profile.package.json` | DSH profile 片段：用 `file:` 依赖挂载 bundle | profile 的 `package.json` |
 | `targets.example.json` | 常驻 watch 的工作区登记表模板 | `~/.dsh/fleetcord/state/fleet_watch/targets.json` |
+| `model-balancer.example.json` | DSH 插件的新会话模型轮转配置模板 | `~/.dsh/dsh-fleet/model-balancer.json` |
 
 `targets.example.json` 的结构由测试守着；改模板时请同时改 `tools/fleet_targets.py` 的校验规则。
 
@@ -60,6 +61,10 @@ python tools/fleet_targets.py validate ~/.dsh/fleetcord/state/fleet_watch/target
 - `path` 必须是本机绝对路径，`~` 不会被 watch 展开；克隆/工作树移动后要回来改这里。
 - `session` / `worker` / `notify` 写 fleetd 别名时，别名要先在 `targets.json`（alias 表）里存在；也可以直接写 session id。
 - 这个文件由 watch 每轮重读，改完不需要重启；用 `python tools/fleetd.py watch --once --json` 确认 `workspaces` 与事件符合预期。**改了 fleetd 代码**才需要重启常驻进程。生效步骤见 [docs/change-flow.md](../docs/change-flow.md)。
+
+## model-balancer.example.json
+
+DSH 插件用它决定新会话的模型候选池与轮转状态文件，默认路径是 `$DSH_HOME/dsh-fleet/model-balancer.json`（`DSH_HOME` 默认 `~/.dsh`）。每来一个全新普通顶层会话都会重读配置；改 `providers` 不需要重启 DSH。默认轮转从候选数组第 2 项开始，状态默认写到同目录 `model-balancer-state.json`。字段与行为见 [packages/fleetcord/README.md](../packages/fleetcord/README.md#新会话模型轮转)。
 
 ## 脱敏约定
 

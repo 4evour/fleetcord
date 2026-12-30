@@ -1,0 +1,15 @@
+{
+  "providers": [
+    {
+      "provider": "fi",
+      "model": "deepseek-v4.1-flash",
+      "reasoningEffort": "max"
+    },
+    {
+      "provider": "opencode-go-2",
+      "model": "deepseek-v4.1-flash",
+      "reasoningEffort": "max"
+    }
+  ],
+  "stateFile": "model-balancer-state.json"
+}

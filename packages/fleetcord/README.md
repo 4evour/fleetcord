@@ -89,6 +89,29 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\tests\verify-bootstrap
 - `fleet_health_monitor.py --stop` 报 `refusing to kill`：pidfile 里的 pid 身份（sid/kind/home/script/创建时间）不符，或仍是旧式纯数字 pidfile。确认进程身份后手工结束；不要强杀身份不明的 pid。
 - 停用边车后新汇报不再入库；host 解析回退的代码片段、任务表备份/恢复、锁文件清理见 [`tools/ROLLBACK.md`](../../tools/ROLLBACK.md)。
 
+## 新会话模型轮转
+
+`agent/created`（只认 `source === 'startup'`）时，插件给**全新、普通、顶层、尚未记录 `model/selection`** 的会话调用 `agent.model.select(...)`，只给该会话追加一条模型选择事件；不调用 `session/selectModel`，所以不会改 `cordis.patch.yml` 里的全局默认模型。resume / clear / compact、subagent / side / rewind、`isSeeded` fork、`delegationDepth > 0` 与已有模型选择的会话都不会被改动；选择过程是同步的，不发送消息，也不调用 `followup` / `inject`。
+
+候选池与游标在 `$DSH_HOME/dsh-fleet/model-balancer.json`，缺省用下面两个套餐（缺省不含 `opencode-go`，需要时自行加入 `providers`）：
+
+```json
+{
+  "providers": [
+    { "provider": "fi", "model": "deepseek-v4.1-flash", "reasoningEffort": "max" },
+    { "provider": "opencode-go-2", "model": "deepseek-v4.1-flash", "reasoningEffort": "max" }
+  ],
+  "stateFile": "model-balancer-state.json"
+}
+```
+
+- `providers` 按数组顺序轮转；配置在每次新会话时重读，后续加套餐只改这个文件，不用重启 DSH。`reasoningEffort` 可省略（省略即不写该字段）。
+- `stateFile` 可选，相对路径相对配置文件目录，支持 `~` 展开；默认同目录 `model-balancer-state.json`。状态文件只含 `nextIndex`、累计分配数与最近一次分配（无凭据）。
+- 没有状态文件（或 `nextIndex` 无效）时从候选数组**第 2 项**开始：默认池下即下一个新会话先分到 `opencode-go-2`，随后与 `fi` 交替。已有状态文件则接着游标继续。新增套餐后游标按新长度取模。
+- 状态写入是 tmp + rename；写失败只告警并在内存继续轮转，下一次成功写入会追平。配置损坏时回退内置两套餐并告警，不会阻塞新会话。
+- `GET /fleet/api/model-balancer`（与其它 `/fleet/api/*` 一样要求宿主鉴权）只读返回 `providers`、`nextIndex`、`nextProvider`、`assigned`、`lastAssignment`、`recent` 与最近 `warning`。
+- 模板：[examples/model-balancer.example.json](../../examples/model-balancer.example.json)。
+
 ## 构建
 
 需要本机有 `tsc`（TypeScript 5+）。构建脚本按 `$env:TSC` → 包内 `node_modules` → PATH 的顺序查找，不依赖任何本机绝对路径。
