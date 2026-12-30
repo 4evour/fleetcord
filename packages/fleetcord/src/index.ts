@@ -577,6 +577,8 @@ interface RelayAgentLike {
   inject?(input: unknown): unknown
   /** Wake a live agent and start a turn (Agent API: send(next-turn, wakeup=true)). */
   followup?(input: unknown): unknown
+  /** Deliver on the next step of a busy turn and wake an idle agent (Agent API: send(next-step, wakeup=true)). */
+  steer?(input: unknown): unknown
 }
 
 /** The slice of `ctx.agents` the relay needs (get + optional resume). */
@@ -606,7 +608,9 @@ function relayAgentOf(handle: unknown): RelayAgentLike | undefined {
   const typed = handle as RelayHandleLike
   const agent = (typed.agent ?? typed) as RelayAgentLike | undefined
   if (agent === undefined) return undefined
-  return typeof agent.followup === 'function' || typeof agent.inject === 'function'
+  return typeof agent.steer === 'function'
+    || typeof agent.followup === 'function'
+    || typeof agent.inject === 'function'
     ? agent
     : undefined
 }
@@ -657,8 +661,14 @@ export async function disposeResumedRelayAgents(): Promise<void> {
   }
 }
 
-/** Wake the target when the Agent API exposes followup; inject alone never wakes. */
+/**
+ * Deliver a relay message to a live agent. Prefer `steer` (next-step + wake):
+ * a busy agent consumes it on its next step instead of leaving it queued in
+ * next-turn until a long turn ends (the "Fleet report piles up in the inbox"
+ * bug). Fall back to `followup` (next-turn + wake), then `inject` (no wake).
+ */
 function deliverToAgent(agent: RelayAgentLike, message: unknown): unknown {
+  if (typeof agent.steer === 'function') return agent.steer(message)
   if (typeof agent.followup === 'function') return agent.followup(message)
   return agent.inject?.(message)
 }
@@ -2780,7 +2790,9 @@ export function apply(ctx: HostContext): void {
           const relayHandle = agents?.get?.(sessionId)
           const relayAgent = (relayHandle?.agent ?? relayHandle) as RelayAgentLike | undefined
           if (relayAgent === undefined
-            || (typeof relayAgent.followup !== 'function' && typeof relayAgent.inject !== 'function')) {
+            || (typeof relayAgent.steer !== 'function'
+              && typeof relayAgent.followup !== 'function'
+              && typeof relayAgent.inject !== 'function')) {
             sendJson(response, 409, { ok: false, error: 'no live agent for this session (open the conversation first)' })
             return
           }
