@@ -14,7 +14,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { BRIEFING } from './briefing.generated.js';
 export const name = 'fleetcord';
 export const inject = ['webServer'];
@@ -2068,7 +2068,362 @@ function fenced(handler) {
         }
     };
 }
+/**
+ * Default pool. `opencode-go` (the old key / exhausted quota route) is
+ * deliberately absent: adding it requires an explicit config edit.
+ */
+export const DEFAULT_MODEL_BALANCER_PROVIDERS = Object.freeze([
+    Object.freeze({ provider: 'fi', model: 'deepseek-v4.1-flash', reasoningEffort: 'max' }),
+    Object.freeze({ provider: 'opencode-go-2', model: 'deepseek-v4.1-flash', reasoningEffort: 'max' }),
+]);
+/** The editable pool configuration; runtime state stays beside it unless overridden. */
+export function modelBalancerConfigFile() {
+    return join(dshHome(), 'dsh-fleet', 'model-balancer.json');
+}
+function defaultModelBalancerStateFile(configFile) {
+    return join(dirname(configFile), 'model-balancer-state.json');
+}
+function copyModelBalancerCandidate(candidate) {
+    return {
+        provider: candidate.provider,
+        model: candidate.model,
+        ...(candidate.reasoningEffort === undefined ? {} : { reasoningEffort: candidate.reasoningEffort }),
+    };
+}
+function defaultModelBalancerProviders() {
+    return DEFAULT_MODEL_BALANCER_PROVIDERS.map(copyModelBalancerCandidate);
+}
+function expandHomePath(file) {
+    if (file === '~')
+        return homedir();
+    if (file.startsWith('~/') || file.startsWith('~\\'))
+        return join(homedir(), file.slice(2));
+    return file;
+}
+function errorSummary(error) {
+    return error instanceof Error ? error.message : String(error);
+}
+/**
+ * Start on the second candidate so the first new session after deploying with
+ * `[fi, opencode-go-2]` lands on `opencode-go-2` (the lighter quota at the time
+ * this policy was requested). A single-entry pool starts on its only entry.
+ */
+function initialModelBalancerIndex(providerCount) {
+    return providerCount > 1 ? 1 : 0;
+}
+function normalizeModelBalancerCandidate(value) {
+    if (value === null || typeof value !== 'object' || Array.isArray(value))
+        return undefined;
+    const record = value;
+    const provider = typeof record.provider === 'string' ? record.provider.trim() : '';
+    const model = typeof record.model === 'string' ? record.model.trim() : '';
+    if (provider === '' || model === '')
+        return undefined;
+    const rawEffort = record.reasoningEffort;
+    if (rawEffort !== undefined && rawEffort !== null && typeof rawEffort !== 'string')
+        return undefined;
+    const effort = typeof rawEffort === 'string' ? rawEffort.trim() : '';
+    if (rawEffort !== undefined && rawEffort !== null && effort === '')
+        return undefined;
+    return {
+        provider,
+        model,
+        ...(effort === '' ? {} : { reasoningEffort: effort }),
+    };
+}
+function normalizeModelBalancerAssignment(value) {
+    if (value === null || typeof value !== 'object' || Array.isArray(value))
+        return undefined;
+    const candidate = normalizeModelBalancerCandidate(value);
+    if (candidate === undefined)
+        return undefined;
+    const record = value;
+    const sessionId = typeof record.sessionId === 'string' ? record.sessionId : '';
+    if (sessionId === '')
+        return undefined;
+    return {
+        sessionId,
+        ...candidate,
+        at: typeof record.at === 'string' ? record.at : '',
+    };
+}
+/**
+ * Read and validate the editable model pool. Missing config is normal (the
+ * built-in two-provider pool is used); malformed config falls back to that pool
+ * with a warning instead of blocking new sessions or touching the global default.
+ */
+export function readModelBalancerConfig(configFile = modelBalancerConfigFile()) {
+    const fallback = (warning) => ({
+        configFile,
+        stateFile: defaultModelBalancerStateFile(configFile),
+        providers: defaultModelBalancerProviders(),
+        ...(warning === undefined ? {} : { warning }),
+    });
+    if (!existsSync(configFile))
+        return fallback();
+    let parsed;
+    try {
+        parsed = JSON.parse(readFileSync(configFile, 'utf8'));
+    }
+    catch (error) {
+        return fallback('could not read config ' + configFile + ': ' + errorSummary(error) + '; using built-in providers');
+    }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return fallback('config ' + configFile + ' must be a JSON object; using built-in providers');
+    }
+    const record = parsed;
+    if (!Array.isArray(record.providers) || record.providers.length === 0) {
+        return fallback('config ' + configFile + ' must define a non-empty providers array; using built-in providers');
+    }
+    const providers = [];
+    for (const raw of record.providers) {
+        const candidate = normalizeModelBalancerCandidate(raw);
+        if (candidate === undefined) {
+            return fallback('config ' + configFile + ' has an invalid provider entry (provider and model are required); using built-in providers');
+        }
+        providers.push(candidate);
+    }
+    let stateFile = defaultModelBalancerStateFile(configFile);
+    let warning;
+    if (record.stateFile !== undefined && record.stateFile !== null) {
+        if (typeof record.stateFile !== 'string' || record.stateFile.trim() === '') {
+            warning = 'config ' + configFile + ' has an invalid stateFile; using ' + stateFile;
+        }
+        else {
+            const configured = expandHomePath(record.stateFile.trim());
+            stateFile = isAbsolute(configured) ? configured : resolve(dirname(configFile), configured);
+        }
+    }
+    return {
+        configFile,
+        stateFile,
+        providers,
+        ...(warning === undefined ? {} : { warning }),
+    };
+}
+function readModelBalancerState(stateFile) {
+    if (!existsSync(stateFile))
+        return {};
+    let parsed;
+    try {
+        parsed = JSON.parse(readFileSync(stateFile, 'utf8'));
+    }
+    catch (error) {
+        return { warning: 'could not read state ' + stateFile + ': ' + errorSummary(error) + '; starting at the initial index' };
+    }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return { warning: 'state ' + stateFile + ' must be a JSON object; starting at the initial index' };
+    }
+    const record = parsed;
+    const nextIndex = record.nextIndex;
+    if (typeof nextIndex !== 'number' || !Number.isSafeInteger(nextIndex) || nextIndex < 0) {
+        return { warning: 'state ' + stateFile + ' has an invalid nextIndex; starting at the initial index' };
+    }
+    const assigned = typeof record.assigned === 'number' && Number.isSafeInteger(record.assigned) && record.assigned >= 0
+        ? record.assigned
+        : 0;
+    const lastAssignment = normalizeModelBalancerAssignment(record.lastAssignment);
+    return {
+        state: {
+            version: 1,
+            nextIndex,
+            assigned,
+            ...(lastAssignment === undefined ? {} : { lastAssignment }),
+            ...(typeof record.updatedAt === 'string' ? { updatedAt: record.updatedAt } : {}),
+        },
+    };
+}
+/** Persist the cursor atomically so a crash cannot leave half-written state. */
+function writeModelBalancerState(stateFile, state) {
+    mkdirSync(dirname(stateFile), { recursive: true });
+    const tmp = stateFile + '.tmp-' + process.pid + '-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+    try {
+        writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n', 'utf8');
+        renameSync(tmp, stateFile);
+    }
+    catch (error) {
+        try {
+            if (existsSync(tmp))
+                unlinkSync(tmp);
+        }
+        catch { /* best-effort cleanup; the original error is what matters */ }
+        throw error;
+    }
+}
+/**
+ * Read the durable subset we care about. `snapshotEvents` is the installed
+ * 0.4.0-rc.2 synchronous API; `ownEvents`/`events` keep older/fake hosts
+ * compatible. An unreadable log is treated as "no recorded selection" so a
+ * genuinely fresh session is not blocked by a diagnostics-only read failure.
+ */
+function sessionHasModelSelection(session) {
+    const hasSelection = (events) => Array.isArray(events)
+        && events.some((event) => {
+            if (event === null || typeof event !== 'object')
+                return false;
+            return event.type === 'model/selection';
+        });
+    for (const method of ['snapshotEvents', 'ownEvents']) {
+        const reader = session[method];
+        if (typeof reader !== 'function')
+            continue;
+        try {
+            if (hasSelection(reader.call(session)))
+                return true;
+        }
+        catch {
+            // Try the next reader; a genuinely fresh Session has nothing to find.
+            continue;
+        }
+    }
+    return hasSelection(session.events);
+}
+function isRotatableNewSession(agent) {
+    if (agent === null || typeof agent !== 'object')
+        return false;
+    const candidate = agent;
+    const session = candidate.session;
+    if (session === undefined || session === null || typeof session !== 'object')
+        return false;
+    const header = session.header;
+    if (header === undefined || header === null || typeof header !== 'object')
+        return false;
+    // Subagent, side conversation, rewind, and fork children must keep their
+    // existing route: only an ordinary, unseeded, top-level new Session balances.
+    if (header.origin !== undefined && header.origin !== null)
+        return false;
+    if (header.isSeeded === true)
+        return false;
+    if (header.delegationDepth !== undefined && header.delegationDepth !== null && header.delegationDepth !== 0)
+        return false;
+    return !sessionHasModelSelection(session);
+}
+/**
+ * Per-host model rotation. The listener is synchronous and serialized by DSH's
+ * `agent/created` dispatch, so reading the state once and advancing in memory is
+ * race-free inside one host process. Persistence failures never block the
+ * selection: the in-memory cursor continues and the next successful write
+ * catches the file up.
+ */
+class ModelBalancer {
+    configFile;
+    initialized = false;
+    stateFile;
+    nextIndex;
+    assigned = 0;
+    lastAssignment;
+    recent = [];
+    warning;
+    constructor(options = {}) {
+        this.configFile = options.configFile ?? modelBalancerConfigFile();
+    }
+    noteWarning(message) {
+        this.warning = message;
+        try {
+            console.warn('[dsh-fleet] model-balancer: ' + message);
+        }
+        catch { /* logging must never break event delivery */ }
+    }
+    adoptState(config) {
+        if (this.initialized && this.stateFile === config.stateFile)
+            return;
+        this.initialized = true;
+        this.stateFile = config.stateFile;
+        const loaded = readModelBalancerState(config.stateFile);
+        if (loaded.warning !== undefined)
+            this.noteWarning(loaded.warning);
+        this.nextIndex = loaded.state?.nextIndex;
+        this.assigned = loaded.state?.assigned ?? 0;
+        this.lastAssignment = loaded.state?.lastAssignment;
+        this.recent = this.lastAssignment === undefined ? [] : [this.lastAssignment];
+    }
+    pick(providers) {
+        const count = providers.length;
+        const index = typeof this.nextIndex === 'number' && Number.isSafeInteger(this.nextIndex) && this.nextIndex >= 0
+            ? this.nextIndex % count
+            : initialModelBalancerIndex(count);
+        return { index, candidate: copyModelBalancerCandidate(providers[index]) };
+    }
+    handleAgentCreated(payload) {
+        try {
+            if (payload === null || typeof payload !== 'object')
+                return;
+            const event = payload;
+            // `startup` is the only fresh-creation source. Resume, clear and compact
+            // sessions retain their recorded route.
+            if (event.source !== 'startup')
+                return;
+            const agent = event.agent;
+            if (!isRotatableNewSession(agent))
+                return;
+            if (agent === undefined || agent.model === undefined || typeof agent.model.select !== 'function') {
+                this.noteWarning('a new session has no agent.model.select; skipped');
+                return;
+            }
+            const config = readModelBalancerConfig(this.configFile);
+            if (config.warning !== undefined)
+                this.noteWarning(config.warning);
+            this.adoptState(config);
+            const { index, candidate } = this.pick(config.providers);
+            // The ONLY model write: an AgentModel selection appends one
+            // `model/selection` event to this Session. It never saves the global default.
+            agent.model.select(copyModelBalancerCandidate(candidate));
+            const sessionId = typeof agent.session?.id === 'string' && agent.session.id !== ''
+                ? agent.session.id
+                : (typeof agent.id === 'string' ? agent.id : 'unknown-session');
+            const assignment = {
+                sessionId,
+                ...copyModelBalancerCandidate(candidate),
+                at: new Date().toISOString(),
+            };
+            this.nextIndex = (index + 1) % config.providers.length;
+            this.assigned += 1;
+            this.lastAssignment = assignment;
+            this.recent = [...this.recent, assignment].slice(-5);
+            try {
+                writeModelBalancerState(config.stateFile, {
+                    version: 1,
+                    nextIndex: this.nextIndex,
+                    assigned: this.assigned,
+                    lastAssignment: assignment,
+                    updatedAt: assignment.at,
+                });
+            }
+            catch (error) {
+                this.noteWarning('could not persist state to ' + config.stateFile + ': ' + errorSummary(error) + '; continuing in memory');
+            }
+            try {
+                console.log('[dsh-fleet] model-balancer: ' + sessionId + ' -> ' + candidate.provider + '/' + candidate.model);
+            }
+            catch { /* logging must never affect assignment */ }
+        }
+        catch (error) {
+            // A synchronous throw from an `agent/created` listener vetoes agent
+            // publication in DSH. Contain every failure here.
+            this.noteWarning('assignment skipped: ' + errorSummary(error));
+        }
+    }
+    status() {
+        const config = readModelBalancerConfig(this.configFile);
+        if (config.warning !== undefined && config.warning !== this.warning)
+            this.noteWarning(config.warning);
+        this.adoptState(config);
+        const { index, candidate } = this.pick(config.providers);
+        return {
+            configFile: config.configFile,
+            stateFile: config.stateFile,
+            providers: config.providers.map(copyModelBalancerCandidate),
+            nextIndex: index,
+            nextProvider: candidate,
+            assigned: this.assigned,
+            lastAssignment: this.lastAssignment === undefined ? null : { ...this.lastAssignment },
+            recent: this.recent.map((assignment) => ({ ...assignment })),
+            ...(this.warning === undefined ? {} : { warning: this.warning }),
+        };
+    }
+}
 export function apply(ctx) {
+    const modelBalancer = new ModelBalancer();
     ctx.effect(() => {
         const disposeHealth = ctx.webServer.register({
             kind: 'exact',
@@ -2179,8 +2534,53 @@ export function apply(ctx) {
                 });
             }),
         });
-        return () => { disposeHealth(); disposeState(); disposeTurnEnd(); disposePending(); };
+        // Read-only view of the new-session rotation: next cursor, provider pool,
+        // and the most recent assignments make "did a new session get balanced?"
+        // observable without reading the state file on disk.
+        const disposeModelBalancer = ctx.webServer.register({
+            kind: 'exact',
+            path: '/fleet/api/model-balancer',
+            auth: 'required',
+            handler: fenced((request, response) => {
+                if ((request.method || 'GET').toUpperCase() !== 'GET') {
+                    sendJson(response, 405, { ok: false, error: 'method not allowed' });
+                    return;
+                }
+                sendJson(response, 200, { ok: true, ...modelBalancer.status() });
+            }),
+        });
+        return () => { disposeHealth(); disposeState(); disposeTurnEnd(); disposePending(); disposeModelBalancer(); };
     }, 'dsh-fleet: /fleet/api/*');
+    // New-session model rotation. `agent/created` is serial and completes before
+    // the agent drives queued work, so selecting here is safe and takes effect on
+    // the first request. The handler is synchronous and contains every failure;
+    // a throw from this listener would veto the host's agent publication.
+    ctx.effect(() => {
+        if (typeof ctx.on !== 'function') {
+            console.warn('[dsh-fleet] model-balancer: agent/created feed unavailable; rotation disabled');
+            return () => { };
+        }
+        try {
+            const off = ctx.on('agent/created', (payload) => {
+                try {
+                    modelBalancer.handleAgentCreated(payload);
+                }
+                catch (error) {
+                    console.error('[dsh-fleet] model-balancer: listener failed:', error);
+                }
+            });
+            return () => {
+                try {
+                    off();
+                }
+                catch { /* already disposed */ }
+            };
+        }
+        catch (error) {
+            console.error('[dsh-fleet] model-balancer: could not subscribe to agent/created:', error);
+            return () => { };
+        }
+    }, 'dsh-fleet: model balancer');
     // Completion wake (path ③): the session feed is the hook. When a bound
     // worker's turn ends, queue ONE notice for the commander; the relay drain
     // below wakes that session on its next turn. A report that already claimed

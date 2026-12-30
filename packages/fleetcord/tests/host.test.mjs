@@ -3,9 +3,9 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 
-import { apply, archiveHoursFromEnv, BRIEFING_VERSION, assistantMessageText, CLAIMED_NOTIFY_STATES, completionNoticeText, decideTurnEnd, DEFAULT_ARCHIVE_HOURS, drainRelayQueue, drainSpawnQueue, MAX_WAKE_ATTEMPTS, notifyKeyClaimed, parseFleetReports, readPendingSummary, readTurnEndStats, retryPendingWakes, turnEndDelivery, turnEndDiagnosticPaths, upsertFleetReports, waitForSessionCompletion } from '../lib/index.js'
+import { apply, archiveHoursFromEnv, BRIEFING_VERSION, assistantMessageText, CLAIMED_NOTIFY_STATES, completionNoticeText, decideTurnEnd, DEFAULT_ARCHIVE_HOURS, DEFAULT_MODEL_BALANCER_PROVIDERS, drainRelayQueue, drainSpawnQueue, MAX_WAKE_ATTEMPTS, modelBalancerConfigFile, notifyKeyClaimed, parseFleetReports, readPendingSummary, readTurnEndStats, retryPendingWakes, turnEndDelivery, turnEndDiagnosticPaths, upsertFleetReports, waitForSessionCompletion } from '../lib/index.js'
 
 /** Minimal fake of the host's route registration + effect disposal. */
 function createHarness(options = {}) {
@@ -2396,4 +2396,373 @@ test('FLEET_ARCHIVE_HOURS falls back to 24 on missing or junk input', () => {
   assert.equal(archiveHoursFromEnv({ FLEET_ARCHIVE_HOURS: '0' }), 0)
   assert.equal(archiveHoursFromEnv({ FLEET_ARCHIVE_HOURS: '-3' }), 24)
   assert.equal(archiveHoursFromEnv({ FLEET_ARCHIVE_HOURS: 'nope' }), 24)
+})
+
+// ---------------------------------------------------------------------------
+// MODELBAL1: new ordinary sessions rotate across provider plans
+// ---------------------------------------------------------------------------
+
+/** Minimal fake of the DSH Agent surface the balancer is allowed to touch. */
+function modelBalancerAgent(sessionId, options = {}) {
+  const selections = []
+  const calls = { followup: 0, inject: 0 }
+  const agent = {
+    id: sessionId,
+    session: {
+      id: sessionId,
+      header: { isSeeded: false, delegationDepth: 0, ...(options.header ?? {}) },
+      snapshotEvents: () => options.events ?? [],
+    },
+    model: {
+      select: (selection) => {
+        if (options.selectError !== undefined) throw options.selectError
+        selections.push(selection)
+      },
+    },
+    followup: () => { calls.followup += 1 },
+    inject: () => { calls.inject += 1 },
+  }
+  return { agent, selections, calls }
+}
+
+function modelBalancerConfig(home, value) {
+  const dir = join(home, 'dsh-fleet')
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, 'model-balancer.json'), typeof value === 'string' ? value : JSON.stringify(value), 'utf8')
+}
+
+test('new ordinary sessions rotate across the default pool using only agent.model.select', async (t) => {
+  await withHome(t, async (harness, home) => {
+    assert.deepEqual(
+      DEFAULT_MODEL_BALANCER_PROVIDERS.map(({ provider, model, reasoningEffort }) => ({ provider, model, reasoningEffort })),
+      [
+        { provider: 'fi', model: 'deepseek-v4.1-flash', reasoningEffort: 'max' },
+        { provider: 'opencode-go-2', model: 'deepseek-v4.1-flash', reasoningEffort: 'max' },
+      ],
+    )
+    assert.equal(DEFAULT_MODEL_BALANCER_PROVIDERS.some(({ provider }) => provider === 'opencode-go'), false,
+      'the old exhausted opencode-go route must not enter the default rotation')
+
+    const assigned = []
+    for (const id of ['session-new-1', 'session-new-2', 'session-new-3']) {
+      const probe = modelBalancerAgent(id)
+      harness.emit('agent/created', { agent: probe.agent, source: 'startup' })
+      assert.equal(probe.selections.length, 1, id + ' must receive exactly one selection')
+      assert.equal(probe.calls.followup, 0, 'rotation must not enqueue a followup turn')
+      assert.equal(probe.calls.inject, 0, 'rotation must not inject a message')
+      assigned.push(probe.selections[0])
+    }
+    // The initial cursor is 1 (opencode-go-2) so the first new session after
+    // deployment relieves the then-heavy fi quota, then the two alternate.
+    assert.deepEqual(assigned.map((selection) => selection.provider), ['opencode-go-2', 'fi', 'opencode-go-2'])
+    assert.deepEqual(assigned[0], { provider: 'opencode-go-2', model: 'deepseek-v4.1-flash', reasoningEffort: 'max' })
+    assert.deepEqual(assigned[1], { provider: 'fi', model: 'deepseek-v4.1-flash', reasoningEffort: 'max' })
+
+    const stateFile = join(home, 'dsh-fleet', 'model-balancer-state.json')
+    const state = JSON.parse(readFileSync(stateFile, 'utf8'))
+    assert.equal(state.nextIndex, 0)
+    assert.equal(state.assigned, 3)
+    assert.equal(state.lastAssignment.provider, 'opencode-go-2')
+    assert.equal(state.lastAssignment.sessionId, 'session-new-3')
+  })
+})
+
+test('rotation state persists across plugin instances and continues fi -> opencode-go-2 -> fi', async (t) => {
+  await withHome(t, async (harness, home) => {
+    const dir = join(home, 'dsh-fleet')
+    mkdirSync(dir, { recursive: true })
+    const stateFile = join(dir, 'model-balancer-state.json')
+    writeFileSync(stateFile, JSON.stringify({ version: 1, nextIndex: 0, assigned: 0 }), 'utf8')
+
+    const first = modelBalancerAgent('session-persist-1')
+    harness.emit('agent/created', { agent: first.agent, source: 'startup' })
+    assert.equal(first.selections[0].provider, 'fi')
+    assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).nextIndex, 1)
+
+    const second = modelBalancerAgent('session-persist-2')
+    harness.emit('agent/created', { agent: second.agent, source: 'startup' })
+    assert.equal(second.selections[0].provider, 'opencode-go-2')
+    assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).nextIndex, 0)
+
+    const third = modelBalancerAgent('session-persist-3')
+    harness.emit('agent/created', { agent: third.agent, source: 'startup' })
+    assert.equal(third.selections[0].provider, 'fi')
+    let persisted = JSON.parse(readFileSync(stateFile, 'utf8'))
+    assert.equal(persisted.nextIndex, 1)
+    assert.equal(persisted.assigned, 3)
+
+    // A fresh apply() is the plugin hot-reload/restart path: it must read the
+    // cursor from disk rather than starting the alternation over.
+    harness.dispose()
+    const reloaded = createHarness()
+    try {
+      const fourth = modelBalancerAgent('session-persist-4')
+      reloaded.emit('agent/created', { agent: fourth.agent, source: 'startup' })
+      assert.equal(fourth.selections[0].provider, 'opencode-go-2')
+      persisted = JSON.parse(readFileSync(stateFile, 'utf8'))
+      assert.equal(persisted.nextIndex, 0)
+      assert.equal(persisted.assigned, 4)
+      assert.equal(persisted.lastAssignment.sessionId, 'session-persist-4')
+    } finally {
+      reloaded.dispose()
+    }
+  })
+})
+
+test('resumed, cleared, compacted, forked, side, rewind, subagent and pre-selected sessions are untouched', async (t) => {
+  await withHome(t, async (harness, home) => {
+    const cases = [
+      { label: 'resume', source: 'resume', options: {} },
+      { label: 'clear', source: 'clear', options: {} },
+      { label: 'compact', source: 'compact', options: {} },
+      { label: 'subagent', source: 'startup', options: { header: { origin: 'subagent' } } },
+      { label: 'side conversation', source: 'startup', options: { header: { origin: 'side' } } },
+      { label: 'rewind child', source: 'startup', options: { header: { origin: 'rewind' } } },
+      { label: 'seeded fork', source: 'startup', options: { header: { isSeeded: true } } },
+      { label: 'delegation child', source: 'startup', options: { header: { delegationDepth: 1 } } },
+      {
+        label: 'already selected',
+        source: 'startup',
+        options: { events: [{ type: 'model/selection', data: { provider: 'fi', model: 'deepseek-v4.1-flash', reasoningEffort: 'max' } }] },
+      },
+    ]
+    for (const [index, entry] of cases.entries()) {
+      const probe = modelBalancerAgent('session-skip-' + index, entry.options)
+      harness.emit('agent/created', { agent: probe.agent, source: entry.source })
+      assert.equal(probe.selections.length, 0, entry.label + ' must not be reassigned')
+      assert.equal(probe.calls.followup, 0)
+      assert.equal(probe.calls.inject, 0)
+    }
+    assert.equal(existsSync(join(home, 'dsh-fleet', 'model-balancer-state.json')), false,
+      'skipped sessions must not consume a rotation slot')
+
+    // Both delegationDepth=0 (the default fake header) and an absent value are
+    // top-level sessions and do rotate. This is the first real assignment.
+    const fresh = modelBalancerAgent('session-skip-fresh', { header: { delegationDepth: undefined } })
+    harness.emit('agent/created', { agent: fresh.agent, source: 'startup' })
+    assert.equal(fresh.selections[0].provider, 'opencode-go-2')
+    assert.equal(JSON.parse(readFileSync(join(home, 'dsh-fleet', 'model-balancer-state.json'), 'utf8')).assigned, 1)
+  })
+})
+
+test('the provider pool, optional effort and stateFile override come from the editable config', async (t) => {
+  await withHome(t, async (harness, home) => {
+    const dir = join(home, 'dsh-fleet')
+    const stateFile = join(dir, 'custom', 'rotation.json')
+    mkdirSync(dirname(stateFile), { recursive: true })
+    writeFileSync(stateFile, JSON.stringify({ version: 1, nextIndex: 0, assigned: 0 }), 'utf8')
+    modelBalancerConfig(home, {
+      providers: [
+        { provider: 'fi', model: 'deepseek-v4.1-flash', reasoningEffort: 'high' },
+        { provider: 'opencode-go-2', model: 'deepseek-v4.1-flash', reasoningEffort: 'max' },
+        { provider: 'third-plan', model: 'third-model' },
+      ],
+      stateFile: 'custom/rotation.json',
+    })
+
+    const assigned = []
+    for (const id of ['session-config-1', 'session-config-2', 'session-config-3']) {
+      const probe = modelBalancerAgent(id)
+      harness.emit('agent/created', { agent: probe.agent, source: 'startup' })
+      assigned.push(probe.selections[0])
+    }
+    assert.deepEqual(assigned, [
+      { provider: 'fi', model: 'deepseek-v4.1-flash', reasoningEffort: 'high' },
+      { provider: 'opencode-go-2', model: 'deepseek-v4.1-flash', reasoningEffort: 'max' },
+      { provider: 'third-plan', model: 'third-model' },
+    ])
+    assert.equal('reasoningEffort' in assigned[2], false, 'an omitted effort stays omitted')
+    assert.equal(existsSync(join(dir, 'model-balancer-state.json')), false, 'the stateFile override is honored')
+    const state = JSON.parse(readFileSync(stateFile, 'utf8'))
+    assert.equal(state.assigned, 3)
+    assert.equal(state.nextIndex, 0)
+    assert.equal(state.lastAssignment.provider, 'third-plan')
+  })
+})
+
+test('adding a provider to the config takes effect on later sessions without reloading the plugin', async (t) => {
+  await withHome(t, async (harness, home) => {
+    const two = [
+      { provider: 'alpha', model: 'alpha-1' },
+      { provider: 'beta', model: 'beta-1' },
+    ]
+    modelBalancerConfig(home, { providers: two })
+    const first = modelBalancerAgent('session-dynamic-1')
+    harness.emit('agent/created', { agent: first.agent, source: 'startup' })
+    assert.equal(first.selections[0].provider, 'beta', 'an unconfigured state starts at the second pool entry')
+
+    modelBalancerConfig(home, { providers: [...two, { provider: 'gamma', model: 'gamma-1' }] })
+    const providers = []
+    for (const id of ['session-dynamic-2', 'session-dynamic-3', 'session-dynamic-4']) {
+      const probe = modelBalancerAgent(id)
+      harness.emit('agent/created', { agent: probe.agent, source: 'startup' })
+      providers.push(probe.selections[0].provider)
+    }
+    assert.deepEqual(providers, ['alpha', 'beta', 'gamma'])
+    const state = JSON.parse(readFileSync(join(home, 'dsh-fleet', 'model-balancer-state.json'), 'utf8'))
+    assert.equal(state.assigned, 4)
+    assert.equal(state.nextIndex, 0)
+  })
+})
+
+test('a corrupt rotation state warns and recovers at the initial index', async (t) => {
+  await withHome(t, async (harness, home) => {
+    const dir = join(home, 'dsh-fleet')
+    mkdirSync(dir, { recursive: true })
+    const stateFile = join(dir, 'model-balancer-state.json')
+    writeFileSync(stateFile, JSON.stringify({ version: 1, nextIndex: 'not-a-number', assigned: 9 }), 'utf8')
+
+    const warnings = []
+    const originalWarn = console.warn
+    console.warn = (...args) => { warnings.push(args.map(String).join(' ')) }
+    try {
+      const first = modelBalancerAgent('session-corrupt-state')
+      harness.emit('agent/created', { agent: first.agent, source: 'startup' })
+      assert.equal(first.selections[0].provider, 'opencode-go-2')
+      assert.ok(warnings.some((line) => line.includes('invalid nextIndex')))
+    } finally {
+      console.warn = originalWarn
+    }
+    const recovered = JSON.parse(readFileSync(stateFile, 'utf8'))
+    assert.equal(recovered.nextIndex, 0)
+    assert.equal(recovered.assigned, 1, 'a corrupt counter does not poison the recovered state')
+  })
+})
+
+test('a state write failure warns and keeps rotating in memory', async (t) => {
+  await withHome(t, async (harness, home) => {
+    const dir = join(home, 'dsh-fleet')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'blocked'), 'a file, not a directory', 'utf8')
+    modelBalancerConfig(home, {
+      providers: DEFAULT_MODEL_BALANCER_PROVIDERS.map((candidate) => ({ ...candidate })),
+      stateFile: 'blocked/state.json',
+    })
+
+    const warnings = []
+    const originalWarn = console.warn
+    console.warn = (...args) => { warnings.push(args.map(String).join(' ')) }
+    try {
+      const assigned = []
+      for (const id of ['session-unwritable-1', 'session-unwritable-2', 'session-unwritable-3']) {
+        const probe = modelBalancerAgent(id)
+        harness.emit('agent/created', { agent: probe.agent, source: 'startup' })
+        assigned.push(probe.selections[0].provider)
+      }
+      assert.deepEqual(assigned, ['opencode-go-2', 'fi', 'opencode-go-2'])
+      assert.ok(warnings.some((line) => line.includes('could not persist state') && line.includes('continuing in memory')),
+        'the write failure must be recorded as a warning')
+    } finally {
+      console.warn = originalWarn
+    }
+
+    const status = await callRoute(harness.route('/fleet/api/model-balancer'))
+    assert.equal(status.status, 200)
+    assert.equal(status.json.assigned, 3, 'the in-memory count survives the failed write')
+    assert.equal(status.json.nextIndex, 0)
+    assert.deepEqual(status.json.recent.map((entry) => entry.provider), ['opencode-go-2', 'fi', 'opencode-go-2'])
+    assert.match(status.json.warning, /could not persist state/)
+  })
+})
+
+test('a throwing model.select is contained and does not consume a rotation slot', async (t) => {
+  await withHome(t, async (harness, home) => {
+    const warnings = []
+    const originalWarn = console.warn
+    console.warn = (...args) => { warnings.push(args.map(String).join(' ')) }
+    try {
+      const bad = modelBalancerAgent('session-bad-select', { selectError: new Error('select exploded') })
+      assert.doesNotThrow(() => harness.emit('agent/created', { agent: bad.agent, source: 'startup' }))
+      assert.equal(bad.selections.length, 0)
+      assert.ok(warnings.some((line) => line.includes('assignment skipped') && line.includes('select exploded')))
+      assert.equal(existsSync(join(home, 'dsh-fleet', 'model-balancer-state.json')), false,
+        'a failed selection must not persist a consumed slot')
+
+      const good = modelBalancerAgent('session-after-failed-select')
+      harness.emit('agent/created', { agent: good.agent, source: 'startup' })
+      assert.equal(good.selections[0].provider, 'opencode-go-2', 'the next healthy session retries the same slot')
+    } finally {
+      console.warn = originalWarn
+    }
+  })
+})
+
+test('malformed config and malformed agent/created payloads fall back without throwing', async (t) => {
+  await withHome(t, async (harness, home) => {
+    modelBalancerConfig(home, '{not valid json')
+    const warnings = []
+    const originalWarn = console.warn
+    console.warn = (...args) => { warnings.push(args.map(String).join(' ')) }
+    try {
+      const payloads = [
+        undefined,
+        null,
+        'startup',
+        {},
+        { source: 'startup' },
+        { source: 'startup', agent: null },
+        { source: 'startup', agent: { session: { header: {} } } },
+        { source: 'startup', agent: { session: { id: 'session-no-model', header: { isSeeded: false } }, model: {} } },
+      ]
+      for (const payload of payloads) {
+        assert.doesNotThrow(() => harness.emit('agent/created', payload))
+      }
+      const first = modelBalancerAgent('session-after-malformed')
+      harness.emit('agent/created', { agent: first.agent, source: 'startup' })
+      assert.equal(first.selections[0].provider, 'opencode-go-2', 'a broken config still rotates on built-in providers')
+      assert.ok(warnings.some((line) => line.includes('could not read config')), 'the bad config is reported')
+    } finally {
+      console.warn = originalWarn
+    }
+  })
+})
+
+test('disposing the plugin unregisters the agent/created listener', async (t) => {
+  await withHome(t, async (harness) => {
+    const before = modelBalancerAgent('session-dispose-before')
+    harness.emit('agent/created', { agent: before.agent, source: 'startup' })
+    assert.equal(before.selections.length, 1)
+
+    harness.dispose()
+    const after = modelBalancerAgent('session-dispose-after')
+    harness.emit('agent/created', { agent: after.agent, source: 'startup' })
+    assert.equal(after.selections.length, 0, 'a disposed listener must never select a model')
+    assert.equal(after.calls.followup, 0)
+    assert.equal(after.calls.inject, 0)
+  })
+})
+
+test('the read-only model-balancer route reports pool, cursor and recent assignments', async (t) => {
+  await withHome(t, async (harness, home) => {
+    const route = harness.route('/fleet/api/model-balancer')
+    const initial = await callRoute(route)
+    assert.equal(initial.status, 200)
+    assert.equal(initial.json.ok, true)
+    assert.equal(initial.json.configFile, modelBalancerConfigFile())
+    assert.equal(initial.json.stateFile, join(home, 'dsh-fleet', 'model-balancer-state.json'))
+    assert.deepEqual(initial.json.providers, DEFAULT_MODEL_BALANCER_PROVIDERS)
+    assert.equal(initial.json.nextIndex, 1)
+    assert.deepEqual(initial.json.nextProvider, {
+      provider: 'opencode-go-2', model: 'deepseek-v4.1-flash', reasoningEffort: 'max',
+    })
+    assert.equal(initial.json.assigned, 0)
+    assert.equal(initial.json.lastAssignment, null)
+    assert.deepEqual(initial.json.recent, [])
+
+    const agent = modelBalancerAgent('session-route-1')
+    harness.emit('agent/created', { agent: agent.agent, source: 'startup' })
+    const after = await callRoute(route)
+    assert.equal(after.json.nextIndex, 0)
+    assert.equal(after.json.nextProvider.provider, 'fi')
+    assert.equal(after.json.assigned, 1)
+    assert.equal(after.json.lastAssignment.sessionId, 'session-route-1')
+    assert.equal(after.json.lastAssignment.provider, 'opencode-go-2')
+    assert.deepEqual(after.json.recent.map((entry) => entry.sessionId), ['session-route-1'])
+
+    const repeat = await callRoute(route)
+    assert.equal(repeat.json.assigned, 1, 'reading the route must not advance the cursor')
+    assert.equal(repeat.json.nextIndex, 0)
+    const post = await callRoute(route, { method: 'POST', body: '{}' })
+    assert.equal(post.status, 405)
+  })
 })
