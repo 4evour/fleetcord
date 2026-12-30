@@ -1067,18 +1067,60 @@ test('a processing batch left by a crash is delivered instead of being stranded'
   assert.equal(readJsonl(paths.queue).length, 0)
 })
 
-test('file relay prefers followup so an idle agent actually wakes', async (t) => {
+test('file relay steers notifications instead of queuing them in next-turn', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-fleet-relay-'))
+  t.after(() => { rmSync(dir, { recursive: true, force: true }) })
+  const paths = relayPaths(dir)
+  writeFileSync(paths.queue, JSON.stringify({
+    id: 'fleet-report-t01-r1', sessionId: 'session-a', text: '【Fleet 完成唤醒】T01 第 1 轮回报',
+  }) + '\n', 'utf8')
+  const calls = []
+  const agent = {
+    steer: (input) => { calls.push(['steer', input]) },
+    followup: (input) => { calls.push(['followup', input]) },
+    inject: (input) => { calls.push(['inject', input]) },
+  }
+  const delivered = await drainRelayQueue({ get: () => ({ agent }) }, paths)
+  assert.equal(delivered, 1)
+  assert.deepEqual(calls.map(([name]) => name), ['steer'], 'steer (next-step + wake) must win over followup (next-turn)')
+  assert.equal(calls[0][1].role, 'user')
+  assert.equal(calls[0][1].source.kind, 'user')
+  assert.equal(calls[0][1].content[0].text, '【Fleet 完成唤醒】T01 第 1 轮回报')
+  assert.equal(readJsonl(paths.queue).length, 0)
+  assert.equal(readJsonl(paths.log)[0].outcome, 'delivered')
+})
+
+test('file relay falls back to followup when steer is unavailable', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-fleet-relay-'))
   t.after(() => { rmSync(dir, { recursive: true, force: true }) })
   const paths = relayPaths(dir)
   writeFileSync(paths.queue, JSON.stringify({ sessionId: 'session-a', text: '继续' }) + '\n', 'utf8')
-  const woke = []
-  const agents = { get: () => ({ agent: { followup: (input) => { woke.push(input) } } }) }
+  const calls = []
+  const agents = {
+    get: () => ({
+      agent: {
+        followup: (input) => { calls.push(['followup', input]) },
+        inject: (input) => { calls.push(['inject', input]) },
+      },
+    }),
+  }
   const delivered = await drainRelayQueue(agents, paths)
   assert.equal(delivered, 1)
-  assert.equal(woke.length, 1, 'followup (wakeup=true) must be used when the agent exposes it')
-  assert.equal(woke[0].role, 'user')
-  assert.equal(woke[0].content[0].text, '继续')
+  assert.deepEqual(calls.map(([name]) => name), ['followup'], 'followup (next-turn + wake) is the fallback without steer')
+  assert.equal(calls[0][1].role, 'user')
+  assert.equal(calls[0][1].content[0].text, '继续')
+})
+
+test('file relay accepts a steer-only agent', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-fleet-relay-'))
+  t.after(() => { rmSync(dir, { recursive: true, force: true }) })
+  const paths = relayPaths(dir)
+  writeFileSync(paths.queue, JSON.stringify({ sessionId: 'session-a', text: '仅 steer' }) + '\n', 'utf8')
+  const calls = []
+  const agents = { get: () => ({ agent: { steer: (input) => { calls.push(input) } } }) }
+  assert.equal(await drainRelayQueue(agents, paths), 1)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].content[0].text, '仅 steer')
 })
 
 test('parseFleetReports binds a subagent session id (bare UUID)', () => {
@@ -1190,6 +1232,41 @@ test('relay injects the operator text verbatim as a user message', async (t) => 
     assert.equal(calls[0].role, 'user', 'the relayed message must carry the user role its event requires')
     assert.equal(typeof calls[0].id, 'string')
     assert.notEqual(calls[0].id, '')
+  })
+})
+
+test('relay route prefers steer so a busy target gets the text on its next step', async (t) => {
+  const calls = []
+  const agent = {
+    steer: (input) => { calls.push(['steer', input]) },
+    followup: (input) => { calls.push(['followup', input]) },
+    inject: (input) => { calls.push(['inject', input]) },
+  }
+  await withAgents(t, { get: () => ({ agent }) }, async (harness) => {
+    const result = await callRoute(harness.route('/fleet/api/relay'), {
+      method: 'POST',
+      body: JSON.stringify({ sessionId: 'session-a', text: '请立即切到 dev 分支' }),
+    })
+    assert.equal(result.status, 200)
+    assert.equal(result.json.delivered, true)
+    assert.deepEqual(calls.map(([name]) => name), ['steer'], 'steer (next-step + wake) must win over followup (next-turn)')
+    assert.equal(calls[0][1].role, 'user')
+    assert.equal(calls[0][1].content[0].text, '请立即切到 dev 分支')
+  })
+})
+
+test('relay route accepts a steer-only live agent', async (t) => {
+  const calls = []
+  const agents = { get: () => ({ agent: { steer: (input) => { calls.push(input) } } }) }
+  await withAgents(t, agents, async (harness) => {
+    const result = await callRoute(harness.route('/fleet/api/relay'), {
+      method: 'POST',
+      body: JSON.stringify({ sessionId: 'session-a', text: '请继续' }),
+    })
+    assert.equal(result.status, 200)
+    assert.equal(result.json.delivered, true)
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].content[0].text, '请继续')
   })
 })
 

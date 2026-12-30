@@ -454,7 +454,9 @@ function relayAgentOf(handle) {
     const agent = (typed.agent ?? typed);
     if (agent === undefined)
         return undefined;
-    return typeof agent.followup === 'function' || typeof agent.inject === 'function'
+    return typeof agent.steer === 'function'
+        || typeof agent.followup === 'function'
+        || typeof agent.inject === 'function'
         ? agent
         : undefined;
 }
@@ -506,8 +508,15 @@ export async function disposeResumedRelayAgents() {
         catch { /* already gone */ }
     }
 }
-/** Wake the target when the Agent API exposes followup; inject alone never wakes. */
+/**
+ * Deliver a relay message to a live agent. Prefer `steer` (next-step + wake):
+ * a busy agent consumes it on its next step instead of leaving it queued in
+ * next-turn until a long turn ends (the "Fleet report piles up in the inbox"
+ * bug). Fall back to `followup` (next-turn + wake), then `inject` (no wake).
+ */
 function deliverToAgent(agent, message) {
+    if (typeof agent.steer === 'function')
+        return agent.steer(message);
     if (typeof agent.followup === 'function')
         return agent.followup(message);
     return agent.inject?.(message);
@@ -2355,7 +2364,9 @@ export function apply(ctx) {
                     const relayHandle = agents?.get?.(sessionId);
                     const relayAgent = (relayHandle?.agent ?? relayHandle);
                     if (relayAgent === undefined
-                        || (typeof relayAgent.followup !== 'function' && typeof relayAgent.inject !== 'function')) {
+                        || (typeof relayAgent.steer !== 'function'
+                            && typeof relayAgent.followup !== 'function'
+                            && typeof relayAgent.inject !== 'function')) {
                         sendJson(response, 409, { ok: false, error: 'no live agent for this session (open the conversation first)' });
                         return;
                     }
