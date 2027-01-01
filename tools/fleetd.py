@@ -1090,7 +1090,13 @@ def _norm_workspace_path(path):
 # workers must run inside their own repo worktree; otherwise their DSH session
 # environment, branch and diff panel show the rules repo instead of the target.
 ISSUE_TO_MERGE_REPO = _norm_workspace_path(
-    os.environ.get("ISSUE_TO_MERGE_REPO", r"D:\issue-to-merge")
+    os.environ.get(
+        "ISSUE_TO_MERGE_REPO",
+        os.path.join(
+            os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+            "issue-to-merge",
+        ),
+    )
 )
 
 
@@ -1143,12 +1149,12 @@ def guard_spawn_cwd(prompt, cwd, enabled=True, allow_rules_repo=False):
     # issue-to-merge itself may use it.
     if cwd_norm == ISSUE_TO_MERGE_REPO and not allow_rules_repo:
         print(
-            "spawn: --cwd 指向规则仓 D:\\issue-to-merge，拒绝派单（硬门）。\n"
+            "spawn: --cwd 指向规则仓 %s，拒绝派单（硬门）。\n"
             "  PR/开发/维护任务必须使用本单独立 worktree，例如\n"
-            "  D:\\worktrees\\<owner>__<repo>\\<issue>，且任务书【工作区】写同一路径。\n"
+            "  <worktrees>/<owner>__<repo>/<issue>，且任务书【工作区】写同一路径。\n"
             "  只有明确修改 issue-to-merge 仓库本身（规则/文档/工具/清理）的任务才可加\n"
             "  --allow-rules-repo；不能因为“方便”或沿用旧任务书把代码任务开在规则仓。\n"
-            "  当前 --cwd: %s" % cwd_norm,
+            "  当前 --cwd: %s" % (ISSUE_TO_MERGE_REPO, cwd_norm),
             file=sys.stderr,
         )
         raise SystemExit(1)
@@ -13609,7 +13615,7 @@ def main():
         "--allow-rules-repo",
         dest="allow_rules_repo",
         action="store_true",
-        help="explicitly allow --cwd D:\\issue-to-merge; only for tasks that modify "
+        help="explicitly allow the rules repo as --cwd; only for tasks that modify "
              "the issue-to-merge repo itself (hard gate rejects it by default)",
     )
     spawn.add_argument(
